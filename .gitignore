@@ -1,0 +1,15 @@
+# Never commit real archives or exports
+*.db
+*.db-journal
+*.csv
+!tests/fixtures/*.csv
+markdown/
+backups/
+
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.venv/
+uv.lock

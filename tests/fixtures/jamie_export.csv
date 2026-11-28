@@ -1,0 +1,10 @@
+meeting_id,title,start_time,end_time,attendees,tags,short_summary,summary,notes,tasks,transcript
+abc123def456,Quarterly planning,2026-03-02T15:00:00.000Z,2026-03-02T15:45:00.000Z,Pat Example <pat@example.com>; sam@example.org,planning; q2,"Roadmap agreed, budget pending","## Executive Summary
+
+- **Pat** proposed the Q2 roadmap.
+- Budget review moved to Friday.",,[ ] Send budget draft → Sam,"[00:00:01 - 00:00:04] Pat Example: Let's start with the roadmap.
+[00:00:05 - 00:00:09] Sam: The budget needs another pass."
+zzz999yyy888,"Vendor call: ""Acme""",2026-03-05T18:30:00.000Z,2026-03-05T18:50:00.000Z,pat@example.com,,Pricing discussed,"## Summary
+
+Acme quoted a monthly price.",Remember to compare quotes.,,[00:00:00 - 00:00:03] Pat Example: What does the starter tier include?
+lock00000001,Locked meeting,2026-03-09T14:00:00.000Z,2026-03-09T14:30:00.000Z,,,Short,Shortened summary.,,,[00:00:00 - 00:00:02] Pat Example: Hello
