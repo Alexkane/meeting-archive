@@ -129,7 +129,7 @@ Tables: `meetings` (one row per meeting, including `raw_json`), `attendees`, `ta
 
 ## Design
 
-The file formats and behaviour every implementation must share (schema, ids, timestamps, sync, MCP tools, backups) are specified in [SPEC.md](SPEC.md), so the archive can be read and written by other implementations, such as a native macOS app.
+The file formats and behaviour every implementation must share (schema, ids, timestamps, sync, MCP tools, backups) are specified in [SPEC.md](SPEC.md), so the archive can be read and written by other implementations. The planned native macOS app is described in [MACOS_APP.md](MACOS_APP.md).
 
 
 **In: adapters.** Providers plug in through the [Adapter pattern](https://en.wikipedia.org/wiki/Adapter_pattern) (GoF, object-adapter form):
