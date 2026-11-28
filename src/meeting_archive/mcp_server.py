@@ -1,0 +1,227 @@
+"""A minimal MCP server over the archive, so AI assistants read your meetings from it.
+
+Why: when a note-taker removes or paywalls its own MCP server, the assistant
+loses your meeting history with it. Serving the archive yourself means
+switching providers never changes what the assistant can see.
+
+Implements just enough of the Model Context Protocol (JSON-RPC 2.0, one
+message per line over stdin/stdout) to expose three read-only tools:
+``search_meetings``, ``list_meetings`` and ``get_meeting``. Standard library
+only. The database is opened read-only, so the server can never modify it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Callable, Optional, TextIO
+
+from . import __version__
+
+DEFAULT_PROTOCOL = "2025-06-18"
+TRANSCRIPT_PAGE = 40_000  # characters per get_meeting call
+
+TOOLS = [
+    {
+        "name": "search_meetings",
+        "description": (
+            "Full-text search across every archived meeting from every note-taker "
+            "(titles, AI summaries, notes, tasks and full transcripts). Returns "
+            "matching meetings, best first, with a short excerpt. Plain words are "
+            "fine; FTS5 syntax (\"exact phrase\", OR, NOT, prefix*) also works."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Words or phrase to search for"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "list_meetings",
+        "description": (
+            "List archived meetings, newest first, optionally filtered by date range "
+            "and/or an attendee's email address. Use this to browse a period or find "
+            "every meeting with someone."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_date": {"type": "string", "description": "ISO date, inclusive, e.g. 2026-09-01"},
+                "to_date": {"type": "string", "description": "ISO date, inclusive"},
+                "attendee": {"type": "string", "description": "Email address or part of one"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+        },
+    },
+    {
+        "name": "get_meeting",
+        "description": (
+            "Get one meeting by id: metadata, attendees, summary, notes, tasks and "
+            "the transcript. Long transcripts are returned in pages; pass the "
+            "returned next_offset as transcript_offset to continue."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Meeting id, e.g. 'granola:not_…' or 'jamie:…'"},
+                "transcript_offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+            "required": ["id"],
+        },
+    },
+]
+
+
+class ToolError(Exception):
+    """A tool failed in a way the assistant should see and can recover from."""
+
+
+class ArchiveReader:
+    """Read-only queries against the archive file."""
+
+    def __init__(self, path: str | Path):
+        path = Path(path).expanduser()
+        if not path.exists():
+            raise FileNotFoundError(f"no archive at {path}")
+        # mode=ro: this process cannot write to the archive, whatever it is asked.
+        self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        self.db.row_factory = sqlite3.Row
+
+    def _attendees(self, meeting_id: str) -> list[str]:
+        """Attendees as 'Name <email>' or bare email."""
+        return [f"{r['name']} <{r['email']}>" if r["name"] else r["email"]
+                for r in self.db.execute(
+                    "SELECT email, name FROM attendees WHERE meeting_id = ? ORDER BY email",
+                    (meeting_id,))]
+
+    def search(self, query: str, limit: int = 10) -> list[dict]:
+        """Full-text search; falls back to plain words if the query isn't valid FTS5."""
+        sql = """SELECT m.id, m.source, m.title, m.start_utc,
+                        snippet(meetings_fts, -1, '«', '»', ' … ', 16) AS excerpt
+                 FROM meetings_fts JOIN meetings m ON m.rowid = meetings_fts.rowid
+                 WHERE meetings_fts MATCH ? ORDER BY rank LIMIT ?"""
+        try:
+            rows = self.db.execute(sql, (query, limit)).fetchall()
+        except sqlite3.OperationalError:
+            # Assistants send things like "Q3-budget" that FTS5 parses as syntax;
+            # retry matching any of the words literally, best matches ranked first.
+            words = re.findall(r"\w+", query)
+            if not words:
+                return []
+            rows = self.db.execute(sql, (" OR ".join(f'"{w}"' for w in words), limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def list(self, from_date: Optional[str] = None, to_date: Optional[str] = None,
+             attendee: Optional[str] = None, limit: int = 50) -> list[dict]:
+        """Meetings newest first, filtered by date range and attendee email."""
+        where, params = [], []
+        if from_date:
+            where.append("m.start_utc >= ?")
+            params.append(from_date)
+        if to_date:
+            # Inclusive of the whole end day.
+            where.append("m.start_utc < date(?, '+1 day')")
+            params.append(to_date[:10])
+        if attendee:
+            where.append("m.id IN (SELECT meeting_id FROM attendees WHERE email LIKE ?)")
+            params.append(f"%{attendee}%")
+        sql = ("SELECT m.id, m.source, m.title, m.start_utc, m.short_summary FROM meetings m"
+               + (" WHERE " + " AND ".join(where) if where else "")
+               + " ORDER BY m.start_utc DESC LIMIT ?")
+        return [dict(r) for r in self.db.execute(sql, (*params, limit))]
+
+    def get(self, meeting_id: str, transcript_offset: int = 0) -> dict:
+        """One meeting with a page of its transcript."""
+        row = self.db.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+        if not row:
+            raise ToolError(f"no meeting with id {meeting_id!r}; use search_meetings or list_meetings to find ids")
+        transcript = row["transcript"] or ""
+        page = transcript[transcript_offset:transcript_offset + TRANSCRIPT_PAGE]
+        end = transcript_offset + len(page)
+        out = {k: row[k] for k in ("id", "source", "title", "start_utc", "end_utc", "url",
+                                   "short_summary", "summary", "notes", "tasks")}
+        out["attendees"] = self._attendees(meeting_id)
+        out["tags"] = [r[0] for r in self.db.execute(
+            "SELECT tag FROM tags WHERE meeting_id = ? ORDER BY tag", (meeting_id,))]
+        if row["incomplete"]:
+            out["note"] = "The provider withheld part of this meeting (e.g. plan limits); content may be shortened."
+        out["transcript"] = page
+        out["transcript_total_chars"] = len(transcript)
+        out["next_offset"] = end if end < len(transcript) else None
+        return out
+
+
+class Server:
+    """Dispatches MCP JSON-RPC messages to an :class:`ArchiveReader`."""
+
+    def __init__(self, reader: ArchiveReader):
+        self.reader = reader
+        self.tools: dict[str, Callable[..., Any]] = {
+            "search_meetings": lambda a: self.reader.search(a["query"], int(a.get("limit", 10))),
+            "list_meetings": lambda a: self.reader.list(a.get("from_date"), a.get("to_date"),
+                                                        a.get("attendee"), int(a.get("limit", 50))),
+            "get_meeting": lambda a: self.reader.get(a["id"], int(a.get("transcript_offset", 0))),
+        }
+
+    def handle(self, msg: dict) -> Optional[dict]:
+        """Handle one request; returns the response, or None for notifications."""
+        method, msg_id = msg.get("method"), msg.get("id")
+        if msg_id is None:
+            return None  # notifications (e.g. notifications/initialized) need no reply
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": (msg.get("params") or {}).get("protocolVersion", DEFAULT_PROTOCOL),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "meeting-archive", "version": __version__},
+                    "instructions": ("Meetings from every note-taker the user has used, in one "
+                                     "archive. Search here before concluding a meeting isn't recorded."),
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": TOOLS}
+            elif method == "tools/call":
+                result = self._call(msg.get("params") or {})
+            else:
+                return {"jsonrpc": "2.0", "id": msg_id,
+                        "error": {"code": -32601, "message": f"method not found: {method}"}}
+        except Exception as exc:  # never let one bad request kill the server
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": str(exc)}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+    def _call(self, params: dict) -> dict:
+        """Run a tool; tool failures are returned as isError results, per MCP."""
+        name, args = params.get("name"), params.get("arguments") or {}
+        if name not in self.tools:
+            return {"isError": True, "content": [{"type": "text", "text": f"unknown tool: {name}"}]}
+        try:
+            data = self.tools[name](args)
+        except (ToolError, KeyError, ValueError, sqlite3.Error) as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=1)}]}
+
+
+def serve(reader: ArchiveReader, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
+    """Read newline-delimited JSON-RPC from stdin and answer on stdout until EOF."""
+    server = Server(reader)
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            reply: Optional[dict] = {"jsonrpc": "2.0", "id": None,
+                                     "error": {"code": -32700, "message": "parse error"}}
+        else:
+            reply = server.handle(msg)
+        if reply is not None:
+            stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            stdout.flush()

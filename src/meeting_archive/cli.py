@@ -110,6 +110,18 @@ def cmd_status(args) -> int:
     return 1 if stale else 0
 
 
+def cmd_mcp(args) -> int:
+    """Serve the archive to AI assistants over MCP (stdio)."""
+    from .mcp_server import ArchiveReader, serve
+    try:
+        reader = ArchiveReader(args.db)
+    except FileNotFoundError as exc:
+        print(exc, file=sys.stderr)  # stdout is reserved for the protocol
+        return 2
+    serve(reader)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Define the CLI."""
     p = argparse.ArgumentParser(prog="meeting-archive", description=__doc__.splitlines()[0])
@@ -148,6 +160,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--watch", nargs="*", default=["granola"],
                    help="sources expected to sync regularly (default: granola)")
     s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("mcp", help="serve the archive read-only to AI assistants over MCP (stdio)")
+    s.set_defaults(func=cmd_mcp)
     return p
 
 
