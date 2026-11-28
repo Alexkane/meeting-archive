@@ -7,7 +7,9 @@ succeeds or fails.
 
 from __future__ import annotations
 
+import gzip
 import json
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -223,25 +225,32 @@ class Store:
 
     # -- maintenance ---------------------------------------------------------
 
-    def backup(self, dest_dir: str | Path, keep: int = 30) -> Path:
-        """Write a verified, dated snapshot into ``dest_dir`` and prune old ones.
+    def backup(self, dest_dir: str | Path, daily: int = 7, weekly: int = 4,
+               monthly: int = 12, compress: bool = True) -> Path:
+        """Write a verified, dated, compressed snapshot into ``dest_dir`` and prune old ones.
 
         - ``VACUUM INTO`` produces a consistent copy even while another process
           (e.g. an MCP refresh) is writing; a plain file copy could catch the
           database mid-write and silently produce a corrupt backup.
         - The snapshot is built next to the live database, checked with
-          ``PRAGMA integrity_check``, and only then moved into ``dest_dir`` in
-          one step, so a syncing folder (Google Drive, Dropbox, iCloud) never
-          sees a partial or unverified file.
-        - Only files named ``<stem>-YYYYMMDD-HHMMSS.db`` are ever pruned, and
-          only after the new snapshot is in place.
+          ``PRAGMA integrity_check``, gzipped (text compresses ~2.5x), and only
+          then moved into ``dest_dir`` in one step, so a syncing folder (Google
+          Drive, Dropbox, iCloud) never sees a partial or unverified file.
+        - Retention keeps the newest snapshot of each of the last ``daily`` days,
+          ``weekly`` ISO weeks and ``monthly`` months (see :func:`snapshots_to_keep`).
+          Only files named ``<stem>-YYYYMMDD-HHMMSS.db[.gz]`` are ever pruned,
+          and only after the new snapshot is in place.
+
+        Restore with ``gunzip -c SNAPSHOT.db.gz > meetings.db``.
         """
         dest = Path(dest_dir).expanduser()
         dest.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        name = f"{self.path.stem}-{stamp}.db"
-        staging = self.path.with_name(f".{name}.partial")
-        staging.unlink(missing_ok=True)
+        name = f"{self.path.stem}-{stamp}.db" + (".gz" if compress else "")
+        staging = self.path.with_name(f".{self.path.stem}-{stamp}.db.partial")
+        staged_gz = staging.with_name(staging.name + ".gz")
+        for leftover in (staging, staged_gz):
+            leftover.unlink(missing_ok=True)
         try:
             self.db.execute("VACUUM INTO ?", (str(staging),))
             check = sqlite3.connect(staging)
@@ -251,12 +260,52 @@ class Store:
                 check.close()
             if result != "ok":
                 raise RuntimeError(f"backup failed integrity check: {result}")
+            ready = staging
+            if compress:
+                with open(staging, "rb") as src, gzip.open(staged_gz, "wb", compresslevel=6) as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                ready = staged_gz
             target = dest / name
-            shutil.move(str(staging), str(target))  # rename, or copy+delete across volumes
+            shutil.move(str(ready), str(target))  # rename, or copy+delete across volumes
         finally:
-            staging.unlink(missing_ok=True)
-        if keep > 0:
-            snapshots = sorted(dest.glob(f"{self.path.stem}-????????-??????.db"))
-            for old in snapshots[:-keep]:
-                old.unlink()
+            for leftover in (staging, staged_gz):
+                leftover.unlink(missing_ok=True)
+
+        existing = {}
+        for f in dest.iterdir():
+            m = SNAPSHOT_RE.match(f.name)
+            if m and m.group(1) == self.path.stem:
+                existing[f] = datetime.strptime(m.group(2), "%Y%m%d-%H%M%S")
+        keep = snapshots_to_keep(existing, daily, weekly, monthly)
+        for f in existing:
+            if f not in keep:
+                f.unlink()
         return target
+
+
+SNAPSHOT_RE = re.compile(r"^(.+)-(\d{8}-\d{6})\.db(?:\.gz)?$")
+
+
+def snapshots_to_keep(snapshots: dict, daily: int = 7, weekly: int = 4, monthly: int = 12) -> set:
+    """Pick which snapshots to retain: grandfather-father-son rotation.
+
+    ``snapshots`` maps any key (e.g. a path) to its timestamp. Keeps the newest
+    snapshot in each of the ``daily`` most recent days, ``weekly`` most recent
+    ISO weeks and ``monthly`` most recent months that have snapshots, plus the
+    newest snapshot overall. Periods without snapshots don't use up a slot, so
+    a Mac that was off for a week loses nothing.
+    """
+    newest_first = sorted(snapshots, key=snapshots.get, reverse=True)
+    keep = set(newest_first[:1])
+    for count, period in ((daily, lambda t: t.date()),
+                          (weekly, lambda t: t.isocalendar()[:2]),
+                          (monthly, lambda t: (t.year, t.month))):
+        seen = []
+        for key in newest_first:
+            p = period(snapshots[key])
+            if p not in seen:
+                if len(seen) >= count:
+                    break
+                seen.append(p)
+                keep.add(key)
+    return keep

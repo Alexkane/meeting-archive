@@ -73,7 +73,8 @@ def cmd_export_markdown(args) -> int:
 
 def cmd_backup(args) -> int:
     """Write a dated snapshot of the database, keeping the newest N."""
-    target = _open(args).backup(args.dest_dir, keep=args.keep)
+    target = _open(args).backup(args.dest_dir, daily=args.daily, weekly=args.weekly,
+                                monthly=args.monthly, compress=not args.no_compress)
     print(f"backup written: {target}")
     return 0
 
@@ -152,9 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("out_dir")
     s.set_defaults(func=cmd_export_markdown)
 
-    s = sub.add_parser("backup", help="write a dated snapshot of the database")
+    s = sub.add_parser("backup", help="write a verified, compressed, dated snapshot")
     s.add_argument("dest_dir")
-    s.add_argument("--keep", type=int, default=30, help="snapshots to keep (0 = all)")
+    s.add_argument("--daily", type=int, default=7, help="keep the last N days (default: %(default)s)")
+    s.add_argument("--weekly", type=int, default=4, help="keep the last N weeks (default: %(default)s)")
+    s.add_argument("--monthly", type=int, default=12, help="keep the last N months (default: %(default)s)")
+    s.add_argument("--no-compress", action="store_true", help="write a plain .db instead of .db.gz")
     s.set_defaults(func=cmd_backup)
 
     s = sub.add_parser("status", help="show counts and sync health")

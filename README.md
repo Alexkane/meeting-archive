@@ -19,7 +19,7 @@ Note-taking apps change plans, move exports and APIs to paid tiers, encrypt thei
 - **Notices when syncing breaks.** Every sync is logged; `status` exits non-zero when a source hasn't synced recently, and the nightly script raises a macOS notification.
 - **Standard library only.** Python 3.10+, no dependencies.
 
-> **Status: early (v0.3).** The Jamie importer has been run against a real 95-meeting export. The Granola adapter follows Granola's published API and is tested against fixtures, but has not yet seen much live data. Please open an issue if something doesn't match what your provider returns.
+> **Status: early (v0.4).** The Jamie importer has been run against a real 95-meeting export. The Granola adapter follows Granola's published API and is tested against fixtures, but has not yet seen much live data. Please open an issue if something doesn't match what your provider returns.
 
 ## Supported providers
 
@@ -100,7 +100,7 @@ launchctl kickstart gui/$(id -u)/com.meeting-archive.nightly   # run once now to
 tail ~/Library/Logs/meeting-archive.log
 ```
 
-Point `MEETING_ARCHIVE_BACKUP_DIR` at a folder that Google Drive for desktop (`~/Library/CloudStorage/GoogleDrive-<you>/My Drive/…`), Dropbox or iCloud syncs. You get off-machine copies without giving any service access to the live database.
+Snapshots are compressed and rotated (7 daily, 4 weekly, 12 monthly), so a year of history takes about two dozen small files. Point `MEETING_ARCHIVE_BACKUP_DIR` at a folder that Google Drive for desktop (`~/Library/CloudStorage/GoogleDrive-<you>/My Drive/…`), Dropbox or iCloud syncs. You get off-machine copies without giving any service access to the live database.
 
 ## Command reference
 
@@ -113,7 +113,7 @@ The archive lives at `~/MeetingArchive/meetings.db` unless you pass `--db PATH` 
 | `mcp [--refresh granola]` | Serve the archive over MCP, optionally with sync-on-read. |
 | `search QUERY` | Full-text search: words, `"exact phrases"`, `OR`, `NOT`, `prefix*`, `title:word`. |
 | `export-markdown DIR` | One Markdown file per meeting, with YAML front matter (works with Obsidian). |
-| `backup DIR [--keep N]` | Consistent, verified snapshot: `VACUUM INTO` (safe while other processes write), `integrity_check`, then moved into place in one step so a syncing folder never sees a partial file. Keeps the newest 30. |
+| `backup DIR` | Verified, compressed snapshot (`.db.gz`, about 40% of the database size). `VACUUM INTO` is safe while other processes write; each snapshot passes `integrity_check` and is moved into place in one step, so a syncing folder never sees a partial file. Keeps the newest per day for 7 days, per week for 4 weeks and per month for 12 months (`--daily/--weekly/--monthly`); `--no-compress` for a plain `.db`. Restore: `gunzip -c SNAPSHOT.db.gz > ~/MeetingArchive/meetings.db`. |
 | `status [--watch SOURCE…]` | Counts and sync health per source; exits 1 if a watched source (default: granola) hasn't synced in 2 days. |
 
 It's plain SQLite, so any tool works too:

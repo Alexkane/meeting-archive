@@ -5,4 +5,4 @@ copies your meetings out of them continuously into one provider-neutral
 SQLite database, so switching tools never costs you your history.
 """
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"

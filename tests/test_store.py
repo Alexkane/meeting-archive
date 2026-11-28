@@ -1,11 +1,13 @@
 """Tests for the SQLite store: idempotent sync, search, failure logging, backup."""
+import gzip
 import sqlite3
+from datetime import datetime, timedelta
 
 import pytest
 
 from meeting_archive.adapters.base import MeetingSource
 from meeting_archive.adapters.jamie_csv import JamieCsvAdapter, JamieExport
-from meeting_archive.store import Meeting
+from meeting_archive.store import Meeting, snapshots_to_keep
 
 
 def test_sync_is_idempotent(store, jamie_csv):
@@ -53,26 +55,51 @@ def test_failed_sync_rolls_back_and_is_logged(store):
     assert run["status"] == "error" and "provider went away" in run["detail"]
 
 
-def test_backup_snapshots_and_prunes(store, jamie_csv, tmp_path):
+def test_backup_is_compressed_verified_and_restorable(store, jamie_csv, tmp_path):
     store.sync_from(JamieCsvAdapter(JamieExport(jamie_csv)))
-    dest = tmp_path / "backups"
-    for i in range(3):
-        # Distinct names without waiting a second between backups.
-        (dest / f"meetings-2020010{i}-000000.db").parent.mkdir(exist_ok=True)
-        (dest / f"meetings-2020010{i}-000000.db").write_bytes(b"old")
+    target = store.backup(tmp_path / "bk")
+    assert target.name.endswith(".db.gz")
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(gzip.decompress(target.read_bytes()))
+    db = sqlite3.connect(restored)
+    assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert db.execute("SELECT count(*) FROM meetings").fetchone()[0] == 3
+    plain = store.backup(tmp_path / "bk2", compress=False)
+    assert plain.suffix == ".db"
+
+
+def test_backup_prunes_only_its_own_snapshots(store, tmp_path):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    for day in range(1, 21):  # 20 old daily snapshots, mixed formats
+        (dest / f"meetings-202001{day:02d}-030000.db{'.gz' if day % 2 else ''}").write_bytes(b"x")
     (dest / "unrelated.db").write_bytes(b"keep me")
-    target = store.backup(dest, keep=2)
-    remaining = sorted(p.name for p in dest.iterdir())
-    assert target.name in remaining and "unrelated.db" in remaining
-    assert len([n for n in remaining if n.startswith("meetings-")]) == 2
-    assert sqlite3.connect(target).execute("SELECT count(*) FROM meetings").fetchone()[0] == 3
+    (dest / "other-20200101-030000.db").write_bytes(b"different archive")
+    store.backup(dest, daily=3, weekly=0, monthly=0)
+    names = sorted(p.name for p in dest.iterdir())
+    assert "unrelated.db" in names and "other-20200101-030000.db" in names
+    assert len([n for n in names if n.startswith("meetings-")]) == 3   # new one + 2 newest old days
+
+
+def test_retention_grandfather_father_son():
+    start = datetime(2026, 1, 1, 3, 0)
+    snaps = {i: start + timedelta(days=i) for i in range(400)}   # a snapshot every day for 400 days
+    snaps["extra"] = start + timedelta(days=399, hours=5)        # two on the newest day
+    keep = snapshots_to_keep(snaps, daily=7, weekly=4, monthly=12)
+    kept_days = sorted({snaps[k].date() for k in keep})
+    assert "extra" in keep and 399 not in keep                   # newest per day wins
+    assert len(keep) <= 7 + 4 + 12
+    assert kept_days[0] >= (start + timedelta(days=399 - 366)).date()  # spans ~a year
+    # Gaps don't consume slots: 3 snapshots far apart are all kept as dailies.
+    sparse = {"a": start, "b": start + timedelta(days=30), "c": start + timedelta(days=90)}
+    assert snapshots_to_keep(sparse, daily=7, weekly=0, monthly=0) == {"a", "b", "c"}
 
 
 def test_backup_leaves_no_partial_files(store, jamie_csv, tmp_path):
     store.sync_from(JamieCsvAdapter(JamieExport(jamie_csv)))
     store.backup(tmp_path / "bk")
-    assert not list(store.path.parent.glob(".*.partial"))
-    assert [p.suffix for p in (tmp_path / "bk").iterdir()] == [".db"]
+    assert not [p for p in store.path.parent.iterdir() if ".partial" in p.name]
+    assert [p.name.endswith(".db.gz") for p in (tmp_path / "bk").iterdir()] == [True]
 
 
 def test_backup_is_consistent_while_another_connection_writes(store, jamie_csv, tmp_path):
@@ -86,5 +113,7 @@ def test_backup_is_consistent_while_another_connection_writes(store, jamie_csv, 
     finally:
         other.rollback()
         other.close()
-    titles = {r[0] for r in sqlite3.connect(target).execute("SELECT title FROM meetings")}
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(gzip.decompress(target.read_bytes()))
+    titles = {r[0] for r in sqlite3.connect(restored).execute("SELECT title FROM meetings")}
     assert "half-written" not in titles and len(titles) == 3
