@@ -1,5 +1,7 @@
 # meeting-archive
 
+[![CI](https://github.com/Alexkane/meeting-archive/actions/workflows/ci.yml/badge.svg)](https://github.com/Alexkane/meeting-archive/actions/workflows/ci.yml)
+
 Keep your meeting notes and transcripts in a SQLite file **you** own, whichever AI note-taker you use.
 
 Note-taking apps change plans, move exports and APIs to paid tiers, encrypt their local caches, or shut down. If your meeting history lives only inside one of them, switching tools means hoping the export button still works on the way out. `meeting-archive` fixes that by **copying your meetings out continuously**, into one provider-neutral database:
@@ -10,6 +12,8 @@ Note-taking apps change plans, move exports and APIs to paid tiers, encrypt thei
 - **Readable without software.** `export-markdown` writes one Markdown file per meeting (works with Obsidian).
 - **Notices when syncing breaks.** Every run is logged; `status` exits non-zero when a source hasn't synced recently.
 - **Standard library only.** Python 3.10+, no dependencies.
+
+> **Status: early (v0.1).** The Jamie importer has been run against a real 95-meeting export. The Granola adapter follows Granola's published API and is tested against recorded-shape fixtures, but has not yet seen much live data. Please open an issue if something doesn't match what your provider returns.
 
 ## Supported providers
 
@@ -26,17 +30,37 @@ Granola encrypted its local cache in 2026, and the key is only readable by the G
 pipx install git+https://github.com/Alexkane/meeting-archive
 ```
 
+If the shell then says `meeting-archive: command not found`, run `pipx ensurepath` and open a new terminal.
+
+## Quick start
+
+```sh
+# 1. Bring in your history from the tool you're leaving (here: Jamie)
+meeting-archive import-jamie ~/Downloads/jamie_meetings_2026-11-28.csv
+
+# 2. Connect the tool you're using now (here: Granola), keeping the key in the macOS Keychain
+security add-generic-password -a "$USER" -s granola-api-key -w   # paste the key when prompted
+GRANOLA_API_KEY="$(security find-generic-password -s granola-api-key -w)" meeting-archive sync-granola
+
+# 3. Check it
+meeting-archive status
+meeting-archive search budget
+```
+
+Then set up the nightly job below so it keeps happening without you.
+
 ## Usage
 
 The archive lives at `~/MeetingArchive/meetings.db` unless you pass `--db` or set `MEETING_ARCHIVE_DB`.
 
 ```sh
-# Import a Jamie export (safe to re-run; unchanged meetings are skipped)
-meeting-archive import-jamie ~/Downloads/jamie_meetings_2026-11-28.csv
+# Import a Jamie export (safe to re-run; unchanged meetings are skipped).
+# Jamie doesn't mark meetings your plan shortened; list their ids to flag them.
+meeting-archive import-jamie ~/Downloads/jamie_meetings_2026-11-28.csv --incomplete <id> <id>
 
-# Pull new and changed Granola notes (incremental after the first run)
-export GRANOLA_API_KEY=grn_...
-meeting-archive sync-granola
+# Pull new and changed Granola notes (incremental after the first run).
+# Reads the key from GRANOLA_API_KEY; avoid putting it in a dotfile.
+GRANOLA_API_KEY="$(security find-generic-password -s granola-api-key -w)" meeting-archive sync-granola
 
 # Search everything: words, "exact phrases", OR, NOT, prefix*, title:word
 meeting-archive search '"pricing" AND title:vendor'
@@ -45,7 +69,8 @@ meeting-archive search '"pricing" AND title:vendor'
 meeting-archive export-markdown ~/MeetingArchive/markdown
 
 # Dated snapshot into a synced folder, keeping the newest 30
-meeting-archive backup ~/Google\ Drive/My\ Drive/meeting-archive-backups
+# (Google Drive for desktop: ~/Library/CloudStorage/GoogleDrive-<you>/My Drive/...)
+meeting-archive backup ~/Library/CloudStorage/GoogleDrive-you@example.com/My\ Drive/meeting-archive-backups
 
 # Counts per source; exits 1 if Granola hasn't synced in 2 days
 meeting-archive status
@@ -53,7 +78,17 @@ meeting-archive status
 
 ### Running it nightly (macOS)
 
-Use `launchd` (cron works too) to run `sync-granola`, `backup` and `status` daily. Point `backup` at a folder that Google Drive, Dropbox or iCloud syncs and you have off-machine copies without giving any service access to the live database.
+`contrib/nightly.sh` runs `sync-granola`, `backup` and `status`, and shows a macOS notification if any of them fails. `contrib/com.meeting-archive.nightly.plist` schedules it with `launchd` at 03:17 each night (or on wake, if the Mac was asleep):
+
+```sh
+cp contrib/com.meeting-archive.nightly.plist ~/Library/LaunchAgents/
+# edit the copy: replace YOU and set MEETING_ARCHIVE_BACKUP_DIR
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.meeting-archive.nightly.plist
+launchctl kickstart gui/$(id -u)/com.meeting-archive.nightly   # run once now to test
+tail ~/Library/Logs/meeting-archive.log
+```
+
+Point the backup folder at something Google Drive, Dropbox or iCloud syncs and you get off-machine copies without giving any service access to the live database. The first time it runs, macOS may ask whether `security` can read the Keychain item; choose **Always Allow**.
 
 ### Querying directly
 
@@ -90,4 +125,4 @@ Never commit real meeting data; the test fixtures are synthetic.
 
 ## License
 
-MIT
+MIT. Not affiliated with Jamie, Granola or any other provider.

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- launchd agent for contrib/nightly.sh. Replace every YOU and the backup path,
+     copy to ~/Library/LaunchAgents/, then:
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.meeting-archive.nightly.plist
+     If the Mac is asleep at the scheduled time, launchd runs the job when it wakes. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.meeting-archive.nightly</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/YOU/meeting-archive/contrib/nightly.sh</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MEETING_ARCHIVE_BACKUP_DIR</key>
+        <string>/Users/YOU/Library/CloudStorage/GoogleDrive-you@example.com/My Drive/meeting-archive-backups</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>17</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/YOU/Library/Logs/meeting-archive.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOU/Library/Logs/meeting-archive.log</string>
+</dict>
+</plist>
