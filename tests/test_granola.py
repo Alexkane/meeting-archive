@@ -5,7 +5,7 @@ import urllib.error
 
 from meeting_archive.adapters.base import MeetingSource
 from meeting_archive.adapters.granola_api import (GranolaApiAdapter, GranolaClient,
-                                                  format_transcript)
+                                                  format_transcript, granola_datetime)
 
 ITEM = lambda who, text, s, e: {"speaker": who, "text": text,
                                 "start_time": f"2026-04-01T10:00:{s:02d}Z",
@@ -113,3 +113,14 @@ def test_retries_on_429():
 
 def test_format_transcript_empty():
     assert format_transcript([]) == ""
+
+
+def test_updated_after_is_sent_as_utc_z():
+    """Granola returns 400 'Invalid date' for '+00:00' offsets; must send ...Z."""
+    assert granola_datetime("2026-11-27T05:48:42+00:00") == "2026-11-27T05:48:42Z"
+    assert granola_datetime("2026-11-27T00:48:42-05:00") == "2026-11-27T05:48:42Z"
+    assert granola_datetime("2026-11-27T05:48:42.123Z") == "2026-11-27T05:48:42Z"
+    calls = []
+    c = client([("/v1/notes?", {"notes": [], "hasMore": False, "cursor": None})], calls)
+    list(c.list_notes(updated_after="2026-11-27T05:48:42+00:00"))
+    assert "updated_after=2026-11-27T05%3A48%3A42Z" in calls[0]

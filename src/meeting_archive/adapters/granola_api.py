@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Iterator, Optional
 
 from ..store import Meeting
@@ -81,9 +81,10 @@ class GranolaClient:
     def list_notes(self, updated_after: Optional[str] = None) -> Iterator[dict]:
         """Yield every accessible note summary, following pagination."""
         cursor = None
+        since = granola_datetime(updated_after) if updated_after else None
         while True:
             _, page = self.get("/v1/notes", {"page_size": 30, "cursor": cursor,
-                                             "updated_after": updated_after})
+                                             "updated_after": since})
             yield from page.get("notes", [])
             cursor = page.get("cursor")
             if not page.get("hasMore") or not cursor:
@@ -106,6 +107,18 @@ class GranolaClient:
             cursor = page.get("cursor")
             if not page.get("hasMore") or not cursor:
                 return
+
+
+def granola_datetime(value: str) -> str:
+    """Format any ISO-8601 timestamp the way Granola's API accepts it: UTC with a 'Z'.
+
+    Granola rejects offsets like '+00:00' ("Invalid date"), which is what
+    Python's isoformat() produces.
+    """
+    ts = _parse_ts(value)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_ts(value: str) -> datetime:
