@@ -66,3 +66,25 @@ def test_backup_snapshots_and_prunes(store, jamie_csv, tmp_path):
     assert target.name in remaining and "unrelated.db" in remaining
     assert len([n for n in remaining if n.startswith("meetings-")]) == 2
     assert sqlite3.connect(target).execute("SELECT count(*) FROM meetings").fetchone()[0] == 3
+
+
+def test_backup_leaves_no_partial_files(store, jamie_csv, tmp_path):
+    store.sync_from(JamieCsvAdapter(JamieExport(jamie_csv)))
+    store.backup(tmp_path / "bk")
+    assert not list(store.path.parent.glob(".*.partial"))
+    assert [p.suffix for p in (tmp_path / "bk").iterdir()] == [".db"]
+
+
+def test_backup_is_consistent_while_another_connection_writes(store, jamie_csv, tmp_path):
+    """An open, uncommitted write elsewhere must not leak into the snapshot."""
+    store.sync_from(JamieCsvAdapter(JamieExport(jamie_csv)))
+    other = sqlite3.connect(store.path, timeout=0)
+    other.execute("BEGIN")
+    other.execute("UPDATE meetings SET title = 'half-written'")
+    try:
+        target = store.backup(tmp_path / "bk")
+    finally:
+        other.rollback()
+        other.close()
+    titles = {r[0] for r in sqlite3.connect(target).execute("SELECT title FROM meetings")}
+    assert "half-written" not in titles and len(titles) == 3

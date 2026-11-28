@@ -8,6 +8,7 @@ succeeds or fails.
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -223,17 +224,37 @@ class Store:
     # -- maintenance ---------------------------------------------------------
 
     def backup(self, dest_dir: str | Path, keep: int = 30) -> Path:
-        """Write a consistent, dated snapshot into ``dest_dir`` and prune old ones.
+        """Write a verified, dated snapshot into ``dest_dir`` and prune old ones.
 
-        Uses ``VACUUM INTO``, which produces a clean copy even if another
-        process is writing. Only files named ``<stem>-YYYYMMDD-HHMMSS.db``
-        created by this method are ever pruned.
+        - ``VACUUM INTO`` produces a consistent copy even while another process
+          (e.g. an MCP refresh) is writing; a plain file copy could catch the
+          database mid-write and silently produce a corrupt backup.
+        - The snapshot is built next to the live database, checked with
+          ``PRAGMA integrity_check``, and only then moved into ``dest_dir`` in
+          one step, so a syncing folder (Google Drive, Dropbox, iCloud) never
+          sees a partial or unverified file.
+        - Only files named ``<stem>-YYYYMMDD-HHMMSS.db`` are ever pruned, and
+          only after the new snapshot is in place.
         """
         dest = Path(dest_dir).expanduser()
         dest.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        target = dest / f"{self.path.stem}-{stamp}.db"
-        self.db.execute("VACUUM INTO ?", (str(target),))
+        name = f"{self.path.stem}-{stamp}.db"
+        staging = self.path.with_name(f".{name}.partial")
+        staging.unlink(missing_ok=True)
+        try:
+            self.db.execute("VACUUM INTO ?", (str(staging),))
+            check = sqlite3.connect(staging)
+            try:
+                result = check.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                check.close()
+            if result != "ok":
+                raise RuntimeError(f"backup failed integrity check: {result}")
+            target = dest / name
+            shutil.move(str(staging), str(target))  # rename, or copy+delete across volumes
+        finally:
+            staging.unlink(missing_ok=True)
         if keep > 0:
             snapshots = sorted(dest.glob(f"{self.path.stem}-????????-??????.db"))
             for old in snapshots[:-keep]:

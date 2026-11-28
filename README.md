@@ -113,7 +113,7 @@ The archive lives at `~/MeetingArchive/meetings.db` unless you pass `--db PATH` 
 | `mcp [--refresh granola]` | Serve the archive over MCP, optionally with sync-on-read. |
 | `search QUERY` | Full-text search: words, `"exact phrases"`, `OR`, `NOT`, `prefix*`, `title:word`. |
 | `export-markdown DIR` | One Markdown file per meeting, with YAML front matter (works with Obsidian). |
-| `backup DIR [--keep N]` | Consistent, dated snapshot (`VACUUM INTO`), keeping the newest 30. |
+| `backup DIR [--keep N]` | Consistent, verified snapshot: `VACUUM INTO` (safe while other processes write), `integrity_check`, then moved into place in one step so a syncing folder never sees a partial file. Keeps the newest 30. |
 | `status [--watch SOURCE…]` | Counts and sync health per source; exits 1 if a watched source (default: granola) hasn't synced in 2 days. |
 
 It's plain SQLite, so any tool works too:
