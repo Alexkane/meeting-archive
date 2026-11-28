@@ -16,10 +16,10 @@ Note-taking apps change plans, move exports and APIs to paid tiers, encrypt thei
 - **An MCP proxy you control.** Your assistant talks to `meeting-archive mcp`, never to a provider. With `--refresh`, each query first pulls the latest meetings from your current provider into the archive (*sync-on-read*), then answers from the archive. Every read extends your backup, and if the provider is down or cuts you off, answers keep coming from what's already archived.
 - **One SQLite file.** No server; back it up by copying it. Full-text search over every transcript (FTS5). Each record also keeps the provider's original data, untouched.
 - **Transcripts first.** Any model can regenerate a summary; the transcript is the part you can't get back.
-- **Notices when syncing breaks.** Every sync is logged; `status` exits non-zero when a source hasn't synced recently, and the nightly script raises a macOS notification.
+- **Notices when syncing breaks.** Every sync is logged; `status` exits non-zero when a source hasn't synced recently, and the nightly job raises a macOS notification.
 - **Standard library only.** Python 3.10+, no dependencies.
 
-> **Status: early (v0.4).** The Jamie importer has been run against a real 95-meeting export. The Granola adapter follows Granola's published API and is tested against fixtures, but has not yet seen much live data. Please open an issue if something doesn't match what your provider returns.
+> **Status: early (v0.5).** The Jamie importer has been run against a real 95-meeting export. The Granola adapter follows Granola's published API and is tested against fixtures, but has not yet seen much live data. Please open an issue if something doesn't match what your provider returns.
 
 ## Supported providers
 
@@ -55,7 +55,7 @@ meeting-archive status
 meeting-archive search budget
 ```
 
-Then connect your assistant (below) and set up the nightly job.
+Then connect your assistant (below) and set up the nightly job (one command, further down).
 
 ## Connect your AI assistant (MCP)
 
@@ -90,17 +90,24 @@ Tool queries always use a read-only database connection; only the refresh step w
 
 ## Nightly job (safety net)
 
-Sync-on-read keeps the archive current whenever you use it. The nightly job covers the days you don't, and makes the off-machine backups. `contrib/nightly.sh` runs `sync-granola`, `backup` and `status`, and shows a macOS notification if any of them fails. `contrib/com.meeting-archive.nightly.plist` schedules it with `launchd` at 03:17 (or on wake, if the Mac was asleep):
+Sync-on-read keeps the archive current whenever you use it. The nightly job covers the days you don't, and makes the off-machine backups. One command sets it up on a Mac:
 
 ```sh
-cp contrib/com.meeting-archive.nightly.plist ~/Library/LaunchAgents/
-# edit the copy: replace YOU and set MEETING_ARCHIVE_BACKUP_DIR
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.meeting-archive.nightly.plist
-launchctl kickstart gui/$(id -u)/com.meeting-archive.nightly   # run once now to test
+meeting-archive install-nightly --backup-dir ~/Dropbox/meeting-archive-backups --run-now
+```
+
+From then on, every day at 03:17 (or when the Mac next wakes) it syncs Granola, writes a backup and checks sync health, and shows a macOS notification if any of those fails. `--run-now` also starts one run straight away so you can see it work:
+
+```sh
 tail ~/Library/Logs/meeting-archive.log
 ```
 
-Snapshots are compressed and rotated (7 daily, 4 weekly, 12 monthly), so a year of history takes about two dozen small files. Point `MEETING_ARCHIVE_BACKUP_DIR` at a folder that Google Drive for desktop (`~/Library/CloudStorage/GoogleDrive-<you>/My Drive/…`), Dropbox or iCloud syncs. You get off-machine copies without giving any service access to the live database.
+- **The backup folder must already exist**, and should be one a cloud service syncs: Dropbox, iCloud Drive, or Google Drive for desktop (`~/Library/CloudStorage/GoogleDrive-<you>/My Drive/…`, in quotes because of the space). You get off-machine copies without giving any service access to the live database. A folder that doesn't exist is refused rather than created, so a mistyped path can't quietly become a local folder that nothing syncs.
+- **The Granola key comes from the Keychain** (Quick start, step 2). Not using Granola? Add `--no-granola` and the job only backs up.
+- **To change it**, run `install-nightly` again with new options (`--hour`, `--minute`, another folder). **To remove it**, run `meeting-archive uninstall-nightly`; your archive and backups are left alone.
+- **Not on a Mac?** Schedule `meeting-archive nightly --backup-dir DIR` with cron or a systemd timer. It is the same job, and exits non-zero when something failed.
+
+Snapshots are compressed and rotated (7 daily, 4 weekly, 12 monthly), so a year of history takes about two dozen small files.
 
 ## Command reference
 
@@ -114,6 +121,8 @@ The archive lives at `~/MeetingArchive/meetings.db` unless you pass `--db PATH` 
 | `search QUERY` | Full-text search: words, `"exact phrases"`, `OR`, `NOT`, `prefix*`, `title:word`. |
 | `export-markdown DIR` | One Markdown file per meeting, with YAML front matter (works with Obsidian). |
 | `backup DIR` | Verified, compressed snapshot (`.db.gz`, about 40% of the database size). `VACUUM INTO` is safe while other processes write; each snapshot passes `integrity_check` and is moved into place in one step, so a syncing folder never sees a partial file. Keeps the newest per day for 7 days, per week for 4 weeks and per month for 12 months (`--daily/--weekly/--monthly`); `--no-compress` for a plain `.db`. Restore: `gunzip -c SNAPSHOT.db.gz > ~/MeetingArchive/meetings.db`. |
+| `nightly [--backup-dir DIR] [--no-granola]` | Sync Granola, back up and check health in one go; a macOS notification and exit code 1 if any step fails. A failed sync doesn't stop the backup. |
+| `install-nightly [--backup-dir DIR] [--hour H] [--minute M] [--run-now]` | Run `nightly` every day with `launchd` (macOS; default 03:17). `uninstall-nightly` removes it. |
 | `status [--watch SOURCE…]` | Counts and sync health per source; exits 1 if a watched source (default: granola) hasn't synced in 2 days. |
 
 It's plain SQLite, so any tool works too:

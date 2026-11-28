@@ -1,4 +1,8 @@
 #!/bin/bash
+# Superseded by `meeting-archive install-nightly` (v0.5), which needs neither this
+# script nor the plist beside it. Both are kept so that a job installed from a
+# clone before then keeps running; delete them once nobody's LaunchAgent points here.
+#
 # Nightly meeting-archive job: sync, back up, check health.
 # Shows a macOS notification if anything fails, so a broken sync can't go unnoticed.
 #

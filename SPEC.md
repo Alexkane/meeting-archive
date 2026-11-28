@@ -213,7 +213,7 @@ One file per meeting, named `YYYY-MM-DD HHMM <title>.md` in local time. The titl
 
 ## 11. Scheduling (informative)
 
-The CLI ships `contrib/nightly.sh` (sync, backup, status, and a macOS notification on any failure) and a `launchd` agent running it daily at 03:17. A native app would replace both with its own scheduler and a login item (`SMAppService`), and MUST apply the same backup (§9) and health (§5.3) rules.
+The CLI has a `nightly` command (sync, backup, status, and a macOS notification on any failure) and `install-nightly`, which installs a `launchd` agent labelled `com.meeting-archive.nightly` that runs it daily at 03:17. A native app would replace both with its own scheduler and a login item (`SMAppService`), and MUST apply the same backup (§9) and health (§5.3) rules.
 
 ## 12. Notes for a native macOS app (informative)
 

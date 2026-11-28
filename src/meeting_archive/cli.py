@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import plistlib
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +20,9 @@ from .adapters.jamie_csv import JamieCsvAdapter, JamieExport
 from .store import Store
 
 DEFAULT_DB = Path.home() / "MeetingArchive" / "meetings.db"
+#: launchd label of the nightly job. The macOS app looks for this agent by
+#: name (MACOS_APP.md, "Coexisting with the CLI"), so it must not change.
+NIGHTLY_LABEL = "com.meeting-archive.nightly"
 
 
 def _open(args) -> Store:
@@ -79,9 +84,8 @@ def cmd_backup(args) -> int:
     return 0
 
 
-def cmd_status(args) -> int:
-    """Show per-source counts and sync health; exits 1 if a source looks stale."""
-    store = _open(args)
+def _print_status(store: Store, watch: list[str], max_age_days: float) -> bool:
+    """Print per-source counts and sync health; returns True if a watched source is stale."""
     rows = {r["source"]: r for r in store.stats()}
     now = datetime.now(timezone.utc)
     stale = False
@@ -89,18 +93,178 @@ def cmd_status(args) -> int:
         span = f", {r['first'][:10]} → {r['last'][:10]}" if r["meetings"] else ""
         print(f"{r['source']}: {r['meetings']} meetings ({r['incomplete']} incomplete){span}; "
               f"last run {r['last_run']} [{r['last_status']}]")
-        if args.max_age_days and r["source"] in args.watch:
+        if max_age_days and r["source"] in watch:
             last_ok = datetime.fromisoformat(r["last_ok"]) if r["last_ok"] else None
-            if not last_ok or now - last_ok > timedelta(days=args.max_age_days):
-                print(f"  WARNING: no successful {r['source']} sync in {args.max_age_days} days")
+            if not last_ok or now - last_ok > timedelta(days=max_age_days):
+                print(f"  WARNING: no successful {r['source']} sync in {max_age_days} days")
                 stale = True
     # A watched source that has never run at all is the most stale of all.
-    for source in args.watch:
+    for source in watch:
         if source not in rows:
             print(f"{source}: never synced")
             print(f"  WARNING: no successful {source} sync yet")
             stale = True
-    return 1 if stale else 0
+    return stale
+
+
+def cmd_status(args) -> int:
+    """Show per-source counts and sync health; exits 1 if a source looks stale."""
+    return 1 if _print_status(_open(args), args.watch, args.max_age_days) else 0
+
+
+def notify(message: str) -> None:
+    """Report a failure on stderr (the nightly job's log) and as a macOS notification.
+
+    The notification is the point of the nightly job: a sync or backup that
+    fails at 03:17 must not go unnoticed. It is best effort; the log line is not.
+    """
+    print(f"meeting-archive: {message}", file=sys.stderr)
+    if sys.platform != "darwin":
+        return
+    try:
+        # The message is passed as an argument, not pasted into the script:
+        # an error text containing a quote would otherwise break the
+        # AppleScript (or be run as part of it).
+        subprocess.run(["osascript", "-e", "on run argv",
+                        "-e", 'display notification (item 1 of argv) with title "meeting-archive"',
+                        "-e", "end run", message], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def cmd_nightly(args) -> int:
+    """Sync, back up and check health in one go; notify if anything fails.
+
+    This is what the scheduled job runs (see ``install-nightly``). Each step
+    runs even if an earlier one failed: a Granola outage must not also cost
+    that night's backup.
+    """
+    from .sync import incremental_sync, make_source
+    store = _open(args)
+    failed = False
+    if not args.no_granola:
+        try:
+            source = make_source("granola", args.keychain_service)
+            _report(source.name, incremental_sync(store, source))
+        except Exception as exc:  # deliberate: report it, then carry on to the backup
+            notify(f"Granola sync failed: {exc}")
+            failed = True
+    if args.backup_dir:
+        try:
+            print(f"backup written: {store.backup(args.backup_dir)}")
+        except Exception as exc:  # deliberate: still run the health check
+            notify(f"backup failed: {exc}")
+            failed = True
+    # Without Granola there is no source expected to sync regularly, so
+    # nothing can be stale.
+    if _print_status(store, [] if args.no_granola else ["granola"], args.max_age_days):
+        notify("a source hasn't synced recently; run: meeting-archive status")
+        failed = True
+    return 1 if failed else 0
+
+
+def _launchctl(*arguments: str) -> int:
+    """Run ``launchctl``; returns its exit code. Separate so tests can stand in for it."""
+    return subprocess.run(["launchctl", *arguments], capture_output=True, timeout=60).returncode
+
+
+def _installed_for(python: str) -> bool:
+    """Whether ``python`` can import this package the way launchd will run it.
+
+    launchd starts the job with no PYTHONPATH and no working directory, so a
+    package that only imports because of either (a source checkout that was
+    never installed) would schedule fine and then fail every night at 03:17.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    try:
+        return subprocess.run([python, "-c", "import meeting_archive"], cwd="/", env=env,
+                              capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _nightly_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{NIGHTLY_LABEL}.plist"
+
+
+def cmd_install_nightly(args) -> int:
+    """Schedule ``nightly`` with launchd: write the agent and load it."""
+    if sys.platform != "darwin":
+        print("install-nightly uses launchd, which is macOS only. On other systems, schedule "
+              "`meeting-archive nightly --backup-dir DIR` with cron or a systemd timer.", file=sys.stderr)
+        return 2
+    if not _installed_for(sys.executable):
+        print("meeting-archive isn't installed for this Python, so a scheduled job couldn't run it. "
+              "Install it first (pipx install git+https://github.com/Alexkane/meeting-archive), "
+              "then run install-nightly again.", file=sys.stderr)
+        return 2
+    command = [
+        # This interpreter, not "meeting-archive": launchd starts jobs with a
+        # bare PATH that doesn't include ~/.local/bin, where pipx puts the
+        # command, and this python is the one that has the package installed.
+        sys.executable, "-m", "meeting_archive.cli",
+        # Spelled out, so the job uses this archive whatever MEETING_ARCHIVE_DB
+        # is (or isn't) in launchd's environment.
+        "--db", str(Path(args.db).expanduser().resolve()), "nightly",
+    ]
+    if args.backup_dir:
+        backup = Path(args.backup_dir).expanduser().resolve()
+        if not backup.is_dir():
+            # Refused rather than created: a mistyped Google Drive path would
+            # otherwise become a local folder that nothing syncs, and the
+            # nightly "backups" would never leave this Mac.
+            print(f"{backup} is not a folder. Create it first (inside a folder your cloud drive syncs).",
+                  file=sys.stderr)
+            return 2
+        command += ["--backup-dir", str(backup)]
+    if args.no_granola:
+        command.append("--no-granola")
+    elif args.keychain_service != "granola-api-key":
+        command += ["--keychain-service", args.keychain_service]
+
+    log = Path.home() / "Library" / "Logs" / "meeting-archive.log"
+    plist = {
+        "Label": NIGHTLY_LABEL,
+        "ProgramArguments": command,
+        # If the Mac is asleep at this time, launchd runs the job when it wakes.
+        "StartCalendarInterval": {"Hour": args.hour, "Minute": args.minute},
+        "StandardOutPath": str(log),
+        "StandardErrorPath": str(log),
+    }
+    path = _nightly_plist_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps(plist))
+
+    domain = f"gui/{os.getuid()}"
+    # Unload any version already loaded (bootstrap refuses to replace one).
+    # Its exit code is ignored: "not loaded" is the usual case.
+    _launchctl("bootout", f"{domain}/{NIGHTLY_LABEL}")
+    if _launchctl("bootstrap", domain, str(path)) != 0:
+        print(f"wrote {path}, but launchd wouldn't load it. Try: launchctl bootstrap {domain} '{path}'",
+              file=sys.stderr)
+        return 1
+    print(f"nightly job installed: runs every day at {args.hour:02d}:{args.minute:02d} "
+          f"(or when the Mac next wakes)")
+    print(f"  backups: {command[command.index('--backup-dir') + 1] if '--backup-dir' in command else 'off (no --backup-dir)'}")
+    print(f"  log:     {log}")
+    if args.run_now:
+        _launchctl("kickstart", f"{domain}/{NIGHTLY_LABEL}")
+        print("  started a run now; check the log in a minute")
+    return 0
+
+
+def cmd_uninstall_nightly(args) -> int:
+    """Stop and remove the scheduled nightly job. The archive and backups are untouched."""
+    if sys.platform != "darwin":
+        print("uninstall-nightly is macOS only", file=sys.stderr)
+        return 2
+    _launchctl("bootout", f"gui/{os.getuid()}/{NIGHTLY_LABEL}")
+    path = _nightly_plist_path()
+    existed = path.exists()
+    path.unlink(missing_ok=True)
+    print("nightly job removed" if existed else "no nightly job was installed")
+    return 0
 
 
 def cmd_mcp(args) -> int:
@@ -167,6 +331,32 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--watch", nargs="*", default=["granola"],
                    help="sources expected to sync regularly (default: granola)")
     s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("nightly", help="sync, back up and check health; notify on failure")
+    s.add_argument("--backup-dir", help="folder for dated snapshots (e.g. inside Google Drive); omit for no backup")
+    s.add_argument("--no-granola", action="store_true", help="skip the Granola sync (and don't expect one)")
+    s.add_argument("--keychain-service", default="granola-api-key",
+                   help="macOS Keychain item holding the key, used when GRANOLA_API_KEY is unset")
+    s.add_argument("--max-age-days", type=float, default=2,
+                   help="fail if Granola hasn't synced in this long (default: %(default)s)")
+    s.set_defaults(func=cmd_nightly)
+
+    s = sub.add_parser("install-nightly", help="run `nightly` every day with launchd (macOS)")
+    s.add_argument("--backup-dir", help="existing folder for snapshots, ideally one a cloud drive syncs")
+    s.add_argument("--no-granola", action="store_true", help="back up only; don't sync Granola")
+    s.add_argument("--keychain-service", default="granola-api-key",
+                   help="macOS Keychain item holding the Granola key")
+    # 03:17, not 03:00: off the hour, when every other scheduled job on the
+    # machine (and on Granola's API) fires.
+    s.add_argument("--hour", type=int, default=3, choices=range(24), metavar="0-23",
+                   help="hour to run at (default: %(default)s)")
+    s.add_argument("--minute", type=int, default=17, choices=range(60), metavar="0-59",
+                   help="minute to run at (default: %(default)s)")
+    s.add_argument("--run-now", action="store_true", help="also start one run right away, to test it")
+    s.set_defaults(func=cmd_install_nightly)
+
+    s = sub.add_parser("uninstall-nightly", help="remove the scheduled nightly job (macOS)")
+    s.set_defaults(func=cmd_uninstall_nightly)
 
     s = sub.add_parser("mcp", help="serve the archive to AI assistants over MCP (stdio)")
     s.add_argument("--refresh", action="append", choices=["granola"], default=[],
