@@ -7,7 +7,13 @@ switching providers never changes what the assistant can see.
 Implements just enough of the Model Context Protocol (JSON-RPC 2.0, one
 message per line over stdin/stdout) to expose three read-only tools:
 ``search_meetings``, ``list_meetings`` and ``get_meeting``. Standard library
-only. The database is opened read-only, so the server can never modify it.
+only. Queries use a read-only connection, so no tool call can modify the archive.
+
+Optionally it acts as a proxy for live providers (sync-on-read): with a
+:class:`~meeting_archive.sync.Refresher`, each tool call first pulls recent
+changes from e.g. Granola into the archive, then answers from the archive.
+Every read therefore also extends your backup, and if the provider is down or
+gone, answers still come from what is already archived.
 """
 
 from __future__ import annotations
@@ -160,8 +166,9 @@ class ArchiveReader:
 class Server:
     """Dispatches MCP JSON-RPC messages to an :class:`ArchiveReader`."""
 
-    def __init__(self, reader: ArchiveReader):
+    def __init__(self, reader: ArchiveReader, refresher=None):
         self.reader = reader
+        self.refresher = refresher  # optional sync-on-read (see meeting_archive.sync)
         self.tools: dict[str, Callable[..., Any]] = {
             "search_meetings": lambda a: self.reader.search(a["query"], int(a.get("limit", 10))),
             "list_meetings": lambda a: self.reader.list(a.get("from_date"), a.get("to_date"),
@@ -201,6 +208,8 @@ class Server:
         name, args = params.get("name"), params.get("arguments") or {}
         if name not in self.tools:
             return {"isError": True, "content": [{"type": "text", "text": f"unknown tool: {name}"}]}
+        if self.refresher is not None:
+            self.refresher.maybe_refresh()  # never raises; failures are logged
         try:
             data = self.tools[name](args)
         except (ToolError, KeyError, ValueError, sqlite3.Error) as exc:
@@ -208,9 +217,10 @@ class Server:
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=1)}]}
 
 
-def serve(reader: ArchiveReader, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
+def serve(reader: ArchiveReader, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout,
+          refresher=None) -> None:
     """Read newline-delimited JSON-RPC from stdin and answer on stdout until EOF."""
-    server = Server(reader)
+    server = Server(reader, refresher)
     for line in stdin:
         line = line.strip()
         if not line:

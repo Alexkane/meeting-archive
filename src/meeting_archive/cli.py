@@ -14,7 +14,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import __version__, markdown
-from .adapters.granola_api import GranolaApiAdapter, GranolaClient
 from .adapters.jamie_csv import JamieCsvAdapter, JamieExport
 from .store import Store
 
@@ -44,20 +43,13 @@ def cmd_import_jamie(args) -> int:
 
 def cmd_sync_granola(args) -> int:
     """Pull new and changed notes from the Granola API."""
-    key = os.environ.get("GRANOLA_API_KEY")
-    if not key:
-        print("Set GRANOLA_API_KEY to a Granola API key (grn_...).", file=sys.stderr)
+    from .sync import incremental_sync, make_source
+    try:
+        source = make_source("granola", args.keychain_service)
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
         return 2
-    store = _open(args)
-    since = None
-    if not args.full:
-        last = store.last_ok_sync("granola")
-        if last:
-            # Overlap a day so edits that land during a run are never missed;
-            # unchanged notes are skipped cheaply on upsert.
-            since = (datetime.fromisoformat(last) - timedelta(days=1)).isoformat()
-    source = GranolaApiAdapter(GranolaClient(key))
-    _report(source.name, store.sync_from(source, since=since))
+    _report(source.name, incremental_sync(_open(args), source, full=args.full))
     return 0
 
 
@@ -111,14 +103,23 @@ def cmd_status(args) -> int:
 
 
 def cmd_mcp(args) -> int:
-    """Serve the archive to AI assistants over MCP (stdio)."""
+    """Serve the archive to AI assistants over MCP (stdio), optionally refreshing live sources."""
+    from functools import partial
+
     from .mcp_server import ArchiveReader, serve
+    from .sync import Refresher, make_source
+    refresher = None
+    if args.refresh:
+        _open(args).close()  # make sure the archive exists before opening it read-only
+        refresher = Refresher(args.db, [partial(make_source, n, args.keychain_service)
+                                        for n in args.refresh],
+                              min_interval=args.refresh_interval)
     try:
         reader = ArchiveReader(args.db)
     except FileNotFoundError as exc:
         print(exc, file=sys.stderr)  # stdout is reserved for the protocol
         return 2
-    serve(reader)
+    serve(reader, refresher=refresher)
     return 0
 
 
@@ -136,8 +137,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Jamie meeting ids your plan locked (content is shortened)")
     s.set_defaults(func=cmd_import_jamie)
 
-    s = sub.add_parser("sync-granola", help="pull notes from the Granola API (needs GRANOLA_API_KEY)")
+    s = sub.add_parser("sync-granola", help="pull notes from the Granola API")
     s.add_argument("--full", action="store_true", help="re-fetch everything, not just recent changes")
+    s.add_argument("--keychain-service", default="granola-api-key",
+                   help="macOS Keychain item holding the key, used when GRANOLA_API_KEY is unset")
     s.set_defaults(func=cmd_sync_granola)
 
     s = sub.add_parser("search", help="full-text search (SQLite FTS5 syntax)")
@@ -161,7 +164,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sources expected to sync regularly (default: granola)")
     s.set_defaults(func=cmd_status)
 
-    s = sub.add_parser("mcp", help="serve the archive read-only to AI assistants over MCP (stdio)")
+    s = sub.add_parser("mcp", help="serve the archive to AI assistants over MCP (stdio)")
+    s.add_argument("--refresh", action="append", choices=["granola"], default=[],
+                   help="sync-on-read: pull recent changes from this live source before answering")
+    s.add_argument("--refresh-interval", type=float, default=300,
+                   help="minimum seconds between refreshes (default: %(default)s)")
+    s.add_argument("--keychain-service", default="granola-api-key",
+                   help="macOS Keychain item holding the Granola key")
     s.set_defaults(func=cmd_mcp)
     return p
 
