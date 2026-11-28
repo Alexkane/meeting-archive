@@ -89,20 +89,24 @@ def cmd_backup(args) -> int:
 def cmd_status(args) -> int:
     """Show per-source counts and sync health; exits 1 if a source looks stale."""
     store = _open(args)
-    rows = store.stats()
-    if not rows:
-        print("archive is empty")
-        return 0
+    rows = {r["source"]: r for r in store.stats()}
     now = datetime.now(timezone.utc)
     stale = False
-    for r in rows:
-        print(f"{r['source']}: {r['meetings']} meetings ({r['incomplete'] or 0} incomplete), "
-              f"{r['first'][:10]} → {r['last'][:10]}; last run {r['last_run']} [{r['last_status']}]")
+    for r in rows.values():
+        span = f", {r['first'][:10]} → {r['last'][:10]}" if r["meetings"] else ""
+        print(f"{r['source']}: {r['meetings']} meetings ({r['incomplete']} incomplete){span}; "
+              f"last run {r['last_run']} [{r['last_status']}]")
         if args.max_age_days and r["source"] in args.watch:
             last_ok = datetime.fromisoformat(r["last_ok"]) if r["last_ok"] else None
             if not last_ok or now - last_ok > timedelta(days=args.max_age_days):
                 print(f"  WARNING: no successful {r['source']} sync in {args.max_age_days} days")
                 stale = True
+    # A watched source that has never run at all is the most stale of all.
+    for source in args.watch:
+        if source not in rows:
+            print(f"{source}: never synced")
+            print(f"  WARNING: no successful {source} sync yet")
+            stale = True
     return 1 if stale else 0
 
 

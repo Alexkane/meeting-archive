@@ -13,8 +13,11 @@ def test_import_search_export_status(tmp_path, jamie_csv, capsys):
     assert len(files) == 3 and all(f.endswith(".md") for f in files)
     locked = next(p for p in (tmp_path / "md").iterdir() if "Locked" in p.name).read_text()
     assert "incomplete: true" in locked
-    # Jamie isn't watched by default, so status is healthy.
-    assert main(["--db", db, "status"]) == 0
+    # Jamie isn't watched; Granola is watched by default and has never synced.
+    assert main(["--db", db, "status", "--watch"]) == 0
+    capsys.readouterr()
+    assert main(["--db", db, "status"]) == 1
+    assert "granola: never synced" in capsys.readouterr().out
 
 
 def test_status_flags_stale_watched_source(tmp_path, jamie_csv, capsys):
@@ -29,3 +32,12 @@ def test_status_flags_stale_watched_source(tmp_path, jamie_csv, capsys):
 def test_sync_granola_requires_key(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("GRANOLA_API_KEY", raising=False)
     assert main(["--db", str(tmp_path / "a.db"), "sync-granola"]) == 2
+
+
+def test_status_reports_source_with_no_meetings(tmp_path, capsys):
+    """A source that synced fine but found nothing must still be listed and healthy."""
+    from meeting_archive.store import Store
+    db = tmp_path / "a.db"
+    Store(db).sync("granola", [])
+    assert main(["--db", str(db), "status"]) == 0
+    assert "granola: 0 meetings" in capsys.readouterr().out

@@ -199,17 +199,25 @@ class Store:
             "SELECT tag FROM tags WHERE meeting_id = ? ORDER BY tag", (meeting_id,))]
 
     def stats(self) -> list[sqlite3.Row]:
-        """Per-source totals plus the latest run of each source."""
+        """Per-source totals and sync health.
+
+        Built from ``sync_runs`` as well as ``meetings``, so a source that has
+        synced but archived nothing yet (or keeps failing) is still reported.
+        """
         return self.db.execute(
-            """SELECT m.source, count(*) AS meetings, sum(m.incomplete) AS incomplete,
-                      min(m.start_utc) AS first, max(m.start_utc) AS last,
-                      (SELECT started_at FROM sync_runs r WHERE r.source = m.source
+            """WITH sources AS (SELECT source FROM sync_runs UNION SELECT source FROM meetings)
+               SELECT s.source,
+                      (SELECT count(*) FROM meetings m WHERE m.source = s.source) AS meetings,
+                      (SELECT coalesce(sum(incomplete), 0) FROM meetings m WHERE m.source = s.source) AS incomplete,
+                      (SELECT min(start_utc) FROM meetings m WHERE m.source = s.source) AS first,
+                      (SELECT max(start_utc) FROM meetings m WHERE m.source = s.source) AS last,
+                      (SELECT started_at FROM sync_runs r WHERE r.source = s.source
                        ORDER BY r.id DESC LIMIT 1) AS last_run,
-                      (SELECT status FROM sync_runs r WHERE r.source = m.source
+                      (SELECT status FROM sync_runs r WHERE r.source = s.source
                        ORDER BY r.id DESC LIMIT 1) AS last_status,
-                      (SELECT max(started_at) FROM sync_runs r WHERE r.source = m.source
+                      (SELECT max(started_at) FROM sync_runs r WHERE r.source = s.source
                        AND r.status = 'ok') AS last_ok
-               FROM meetings m GROUP BY m.source ORDER BY m.source"""
+               FROM sources s ORDER BY s.source"""
         ).fetchall()
 
     # -- maintenance ---------------------------------------------------------
