@@ -7,7 +7,7 @@ import pytest
 
 from meeting_archive.adapters.base import MeetingSource
 from meeting_archive.adapters.jamie_csv import JamieCsvAdapter, JamieExport
-from meeting_archive.store import Meeting, snapshots_to_keep
+from meeting_archive.store import Meeting, canonical_utc, snapshots_to_keep
 
 
 def test_sync_is_idempotent(store, jamie_csv):
@@ -117,3 +117,29 @@ def test_backup_is_consistent_while_another_connection_writes(store, jamie_csv, 
     restored.write_bytes(gzip.decompress(target.read_bytes()))
     titles = {r[0] for r in sqlite3.connect(restored).execute("SELECT title FROM meetings")}
     assert "half-written" not in titles and len(titles) == 3
+
+
+def test_timestamps_are_canonical():
+    assert canonical_utc("2026-11-27T07:59:42.000Z") == "2026-11-27T07:59:42.000Z"   # Jamie
+    assert canonical_utc("2026-04-01T10:00:00Z") == "2026-04-01T10:00:00.000Z"        # Granola
+    assert canonical_utc("2026-04-01T06:00:00.123456-04:00") == "2026-04-01T10:00:00.123Z"
+    assert canonical_utc("2026-04-01") == "2026-04-01T00:00:00.000Z"
+    assert canonical_utc(None) is None and canonical_utc("") is None
+
+
+def test_store_writes_canonical_timestamps(store):
+    store.sync("t", [Meeting(source="t", source_id="1", title="x", raw={},
+                             start_utc="2026-04-01T06:00:00-04:00", end_utc="2026-04-01T10:30:00Z")])
+    row = store.db.execute("SELECT start_utc, end_utc FROM meetings").fetchone()
+    assert tuple(row) == ("2026-04-01T10:00:00.000Z", "2026-04-01T10:30:00.000Z")
+
+
+def test_refuses_newer_schema(tmp_path):
+    path = tmp_path / "future.db"
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA user_version = 99")
+    db.close()
+    from meeting_archive.store import Store
+    with pytest.raises(RuntimeError, match="schema version 99"):
+        Store(path)
+    assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == 99  # untouched

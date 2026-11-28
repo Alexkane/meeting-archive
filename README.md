@@ -129,6 +129,9 @@ Tables: `meetings` (one row per meeting, including `raw_json`), `attendees`, `ta
 
 ## Design
 
+The file formats and behaviour every implementation must share (schema, ids, timestamps, sync, MCP tools, backups) are specified in [SPEC.md](SPEC.md), so the archive can be read and written by other implementations, such as a native macOS app.
+
+
 **In: adapters.** Providers plug in through the [Adapter pattern](https://en.wikipedia.org/wiki/Adapter_pattern) (GoF, object-adapter form):
 
 - **Target**: `MeetingSource` (`adapters/base.py`) is the only interface the archive talks to. It has a `name` and a `meetings(since=None)` method that yields `Meeting` objects.

@@ -22,6 +22,26 @@ if TYPE_CHECKING:  # avoid a runtime import cycle with adapters.base
     from .adapters.base import MeetingSource
 
 
+#: Database format version; must match PRAGMA user_version in schema.sql and SPEC.md.
+SCHEMA_VERSION = 1
+
+
+def canonical_utc(value: Optional[str]) -> Optional[str]:
+    """Normalize an ISO-8601 timestamp to the archive's one format: ``YYYY-MM-DDTHH:MM:SS.fffZ``.
+
+    Fixed width and always UTC, so timestamps from any provider sort and
+    compare correctly as plain strings (see SPEC.md, "Timestamps").
+    Date-only values become midnight UTC; values without an offset are taken as UTC.
+    """
+    if not value:
+        return None
+    ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    ts = ts.astimezone(timezone.utc)
+    return ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z"
+
+
 def utcnow() -> str:
     """Current time as an ISO-8601 UTC string, to the second."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -74,6 +94,12 @@ class Store:
         # Rollback journal rather than WAL: the archive stays one self-contained
         # file, which is what you want for copying, syncing and backing up.
         self.db.execute("PRAGMA journal_mode = DELETE")
+        # Never write to (or silently re-stamp) an archive made by a newer version.
+        found = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if found > SCHEMA_VERSION:
+            self.db.close()
+            raise RuntimeError(f"{self.path} uses schema version {found}; this version of "
+                               f"meeting-archive understands up to {SCHEMA_VERSION}. Upgrade it.")
         schema = resources.files("meeting_archive").joinpath("schema.sql").read_text()
         self.db.executescript(schema)
 
@@ -94,6 +120,7 @@ class Store:
         if row and row["raw_json"] == raw:
             return "unchanged"
         now = utcnow()
+        start, end = canonical_utc(m.start_utc), canonical_utc(m.end_utc)
         self.db.execute(
             """INSERT INTO meetings (id, source, source_id, title, start_utc, end_utc,
                    short_summary, summary, notes, tasks, transcript, url, incomplete,
@@ -106,7 +133,7 @@ class Store:
                    transcript=excluded.transcript, url=excluded.url,
                    incomplete=excluded.incomplete, raw_json=excluded.raw_json,
                    updated_at=excluded.updated_at""",
-            (m.id, m.source, m.source_id, m.title, m.start_utc, m.end_utc,
+            (m.id, m.source, m.source_id, m.title, start, end,
              m.short_summary, m.summary, m.notes, m.tasks, m.transcript, m.url,
              int(m.incomplete), raw, now, now),
         )
