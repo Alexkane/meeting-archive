@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import __version__, markdown
 from .adapters.jamie_csv import JamieCsvAdapter, JamieExport
-from .store import Store
+from .store import NotAnArchive, Store
 
 DEFAULT_DB = Path.home() / "MeetingArchive" / "meetings.db"
 #: launchd label of the nightly job. The macOS app looks for this agent by
@@ -36,6 +36,9 @@ def _report(source: str, result) -> None:
     """Print a one-line summary of a sync run."""
     print(f"{source}: {result.seen} seen, {result.inserted} new, "
           f"{result.updated} updated, {result.unchanged} unchanged")
+    # A skipped record is kept out of the archive but never out of sight.
+    for record, why in result.skipped:
+        print(f"  skipped {record}: {why}", file=sys.stderr)
 
 
 def cmd_import_jamie(args) -> int:
@@ -43,6 +46,13 @@ def cmd_import_jamie(args) -> int:
     store = _open(args)
     source = JamieCsvAdapter(JamieExport(args.csv), incomplete_ids=args.incomplete or ())
     _report(source.name, store.sync_from(source))
+    if args.incomplete:
+        # Set directly as well. The flag isn't part of Jamie's record, so a
+        # meeting imported before counts as unchanged and the import above
+        # leaves it as it was: `--incomplete` on a second run did nothing.
+        marked = store.mark_incomplete(source.name, args.incomplete)
+        if marked:
+            print(f"{source.name}: {marked} marked incomplete")
     return 0
 
 
@@ -81,6 +91,18 @@ def cmd_backup(args) -> int:
     target = _open(args).backup(args.dest_dir, daily=args.daily, weekly=args.weekly,
                                 monthly=args.monthly, compress=not args.no_compress)
     print(f"backup written: {target}")
+    return 0
+
+
+def cmd_restore(args) -> int:
+    """Replace the archive's content with a snapshot, keeping a copy of what was there."""
+    try:
+        restored = _open(args).restore(args.snapshot)
+    except (NotAnArchive, FileNotFoundError, OSError) as exc:
+        print(f"nothing was changed: {exc}", file=sys.stderr)
+        return 1
+    print(f"restored {restored.meetings} meetings from {args.snapshot}")
+    print(f"the previous archive ({restored.previous_meetings} meetings) was kept as {restored.safety_copy}")
     return 0
 
 
@@ -183,6 +205,14 @@ def _installed_for(python: str) -> bool:
         return False
 
 
+#: Run by /bin/sh with the interpreter as $0 (see `cmd_install_nightly`).
+#: Exit 78 is sysexits' EX_CONFIG.
+NIGHTLY_WRAPPER = """if [ -x "$0" ]; then exec "$0" "$@"; fi
+echo "meeting-archive: $0 is missing (was Python upgraded?). Reinstall meeting-archive, then run: meeting-archive install-nightly" >&2
+/usr/bin/osascript -e 'display notification "The nightly job could not start. Reinstall meeting-archive, then run install-nightly again." with title "meeting-archive"' >/dev/null 2>&1
+exit 78"""
+
+
 def _nightly_plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{NIGHTLY_LABEL}.plist"
 
@@ -199,6 +229,13 @@ def cmd_install_nightly(args) -> int:
               "then run install-nightly again.", file=sys.stderr)
         return 2
     command = [
+        # Through /bin/sh, which checks the interpreter is still there. pipx's
+        # python is a link to Homebrew's, and `brew upgrade` (3.12 to 3.13)
+        # leaves it pointing at nothing. launchd then can't start the job at
+        # all, Python never runs, so neither does notify(): no notification
+        # and nothing in the log, which is exactly what this job exists to
+        # prevent. $0 is the interpreter and "$@" the rest of this list.
+        "/bin/sh", "-c", NIGHTLY_WRAPPER,
         # This interpreter, not "meeting-archive": launchd starts jobs with a
         # bare PATH that doesn't include ~/.local/bin, where pipx puts the
         # command, and this python is the one that has the package installed.
@@ -240,6 +277,11 @@ def cmd_install_nightly(args) -> int:
     # Unload any version already loaded (bootstrap refuses to replace one).
     # Its exit code is ignored: "not loaded" is the usual case.
     _launchctl("bootout", f"{domain}/{NIGHTLY_LABEL}")
+    # The Mac app's "Turn It Off" runs `launchctl disable`, which launchd
+    # remembers outside this plist. Without undoing it here, reinstalling
+    # either fails to load or loads a job that never runs. Harmless when the
+    # job was never disabled.
+    _launchctl("enable", f"{domain}/{NIGHTLY_LABEL}")
     if _launchctl("bootstrap", domain, str(path)) != 0:
         print(f"wrote {path}, but launchd wouldn't load it. Try: launchctl bootstrap {domain} '{path}'",
               file=sys.stderr)
@@ -357,6 +399,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-compress", action="store_true", help="write a plain .db instead of .db.gz")
     s.set_defaults(func=cmd_backup)
 
+    s = sub.add_parser("restore", help="replace the archive with a snapshot, keeping a copy of what was there")
+    s.add_argument("snapshot", help="a file written by 'backup' (.db.gz or .db)")
+    s.set_defaults(func=cmd_restore)
+
     s = sub.add_parser("status", help="show counts and sync health")
     s.add_argument("--max-age-days", type=float, default=2,
                    help="warn (exit 1) if a watched source hasn't synced in this long")
@@ -373,7 +419,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fail if Granola hasn't synced in this long (default: %(default)s)")
     s.set_defaults(func=cmd_nightly)
 
-    s = sub.add_parser("install-nightly", help="run `nightly` every day with launchd (macOS)")
+    s = sub.add_parser("install-nightly", help="run 'nightly' every day with launchd (macOS)")
     s.add_argument("--backup-dir", help="existing folder for snapshots, ideally one a cloud drive syncs")
     s.add_argument("--no-granola", action="store_true", help="back up only; don't sync Granola")
     s.add_argument("--keychain-service", default="granola-api-key",
@@ -398,7 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--keychain-service", default="granola-api-key",
                    help="macOS Keychain item holding the Granola key")
     s.add_argument("--no-activity-log", action="store_true",
-                   help="don't record what assistants ask for (see `activity`)")
+                   help="don't record what assistants ask for (see 'activity')")
     s.set_defaults(func=cmd_mcp)
 
     s = sub.add_parser("activity", help="show what AI assistants have asked for")
@@ -411,7 +457,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     """Entry point for the ``meeting-archive`` command."""
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except NotAnArchive as exc:
+        # --db pointed at something that isn't an archive: say so, without a traceback.
+        print(f"meeting-archive: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

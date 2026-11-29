@@ -14,6 +14,10 @@ from typing import Optional
 from .store import Store
 
 
+#: Bytes of a meeting's title kept in its file name (see `safe_name`).
+MAX_NAME_BYTES = 200
+
+
 def _ts(value: str, tz: Optional[tzinfo]) -> datetime:
     """Parse an ISO timestamp and convert it to ``tz`` (system local if None)."""
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(tz)
@@ -21,8 +25,14 @@ def _ts(value: str, tz: Optional[tzinfo]) -> datetime:
 
 def safe_name(title: str) -> str:
     """Make a title safe for file names on macOS, Windows and Linux."""
-    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", title).strip().rstrip(".")
-    return re.sub(r"\s+", " ", name)[:80] or "Untitled"
+    name = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", title)).strip()[:80]
+    # File names are limited to 255 BYTES on every common file system, and 80
+    # characters of Japanese or emoji are 240 to 320. Cut on a character
+    # boundary, leaving room for the date prefix, a " (2)" and ".md".
+    name = name.encode("utf-8")[:MAX_NAME_BYTES].decode("utf-8", "ignore")
+    # Trailing dots and spaces are stripped LAST: cutting can expose one, and
+    # Windows silently drops them, so two names would collide there.
+    return name.rstrip(". ") or "Untitled"
 
 
 def _yaml(value: str) -> str:

@@ -27,8 +27,22 @@ BASE_URL = "https://public-api.granola.ai"
 USER_AGENT = "meeting-archive (+https://github.com/Alexkane/meeting-archive)"
 
 
+#: Longest wait between tries. A server asking for an hour (``Retry-After:
+#: 3600``) would otherwise park the sync, and inside ``mcp --refresh`` the
+#: assistant's tool call with it, for an hour.
+MAX_WAIT = 120.0
+#: If this many records or more are fetched and every one is skipped, the
+#: fault is not in the records (SPEC §5.1).
+ALL_SKIPPED_FAILS_AT = 5
+
+
 class GranolaError(RuntimeError):
     """An error response from the Granola API."""
+
+    def __init__(self, message: str, status: Optional[int] = None):
+        super().__init__(message)
+        #: The HTTP status, when the failure was a response rather than the network.
+        self.status = status
 
 
 class GranolaClient:
@@ -51,7 +65,9 @@ class GranolaClient:
         """GET a JSON endpoint; retries on 429/5xx. Returns (status, body)."""
         query = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v is not None})
         url = f"{self.base_url}{path}" + (f"?{query}" if query else "")
-        for attempt in range(6):
+        attempts = 6
+        problem = "kept failing after retries"
+        for attempt in range(attempts):
             wait = self.min_interval - (time.monotonic() - self._last)
             if wait > 0:
                 self._sleep(wait)
@@ -61,22 +77,40 @@ class GranolaClient:
                 "Accept": "application/json",
                 "User-Agent": USER_AGENT,
             })
+            retry_after = None
             try:
                 with self._opener(req, timeout=60) as resp:
                     return resp.status, json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as err:
                 if err.code == 429 or err.code >= 500:
-                    # Exponential backoff, honouring Retry-After when present.
-                    retry_after = err.headers.get("Retry-After") if err.headers else None
-                    self._sleep(float(retry_after) if retry_after else 2 ** attempt)
-                    continue
-                body = err.read().decode("utf-8", "replace")[:500]
-                if err.code == 413:
-                    return 413, {}
-                if err.code == 401:
-                    raise GranolaError("Granola rejected the API key (401). Check GRANOLA_API_KEY.") from err
-                raise GranolaError(f"GET {path} failed: HTTP {err.code} {body}") from err
-        raise GranolaError(f"GET {path} kept failing after retries")
+                    # Exponential backoff, honouring Retry-After when it is a
+                    # number of seconds. Its other form is a date, which
+                    # float() raised on and ended the sync; that form simply
+                    # falls back to the backoff.
+                    try:
+                        retry_after = float(err.headers.get("Retry-After")) if err.headers else None
+                    except (TypeError, ValueError):
+                        retry_after = None
+                    problem = f"failed: HTTP {err.code}"
+                else:
+                    body = err.read().decode("utf-8", "replace")[:500]
+                    if err.code == 413:
+                        return 413, {}
+                    if err.code == 401:
+                        raise GranolaError("Granola rejected the API key (401). Check GRANOLA_API_KEY.",
+                                           status=401) from err
+                    raise GranolaError(f"GET {path} failed: HTTP {err.code} {body}", status=err.code) from err
+            except (urllib.error.URLError, OSError) as err:
+                # The network, not Granola: a timeout, a dropped connection, a
+                # lid closed mid-request. Retried like a 5xx. Raised at once,
+                # one Wi-Fi blip threw away every note a long first sync had
+                # fetched, and the next attempt started again from nothing.
+                # (TimeoutError and ConnectionError are OSErrors.)
+                problem = f"failed: {getattr(err, 'reason', None) or err}"
+            # No wait after the last try: there is nothing left to wait for.
+            if attempt < attempts - 1:
+                self._sleep(min(retry_after if retry_after is not None else 2 ** attempt, MAX_WAIT))
+        raise GranolaError(f"GET {path} {problem}")
 
     def list_notes(self, updated_after: Optional[str] = None) -> Iterator[dict]:
         """Yield every accessible note summary, following pagination."""
@@ -165,17 +199,47 @@ class GranolaApiAdapter(MeetingSource):
 
     def __init__(self, client: GranolaClient):
         self.client = client  # the adaptee, held by composition
+        #: ``(id, why)`` for each note the last ``meetings()`` call left out.
+        self.skipped: list[tuple[str, str]] = []
 
     def describe(self) -> str:
         """Record which API a sync came from."""
         return f"granola api {self.client.base_url}"
 
     def meetings(self, since: Optional[str] = None) -> Iterator[Meeting]:
-        """Yield every note updated after ``since`` (all notes if None)."""
+        """Yield every note updated after ``since`` (all notes if None).
+
+        A note that can't be fetched or translated is left out and named in
+        ``skipped``; the others are still yielded (SPEC §5.1). Without this,
+        one note Granola lists but won't serve (a shared note whose access was
+        withdrawn answers 403) failed the whole run, and because a failed run
+        never moves the incremental window on, every later run met the same
+        note and failed too: nothing was archived again, with no way out.
+        """
+        self.skipped.clear()
+        yielded = 0
         for summary in self.client.list_notes(updated_after=since):
             if summary.get("deleted_at"):
                 continue  # never let a deletion upstream erase archived history
-            yield self.to_meeting(self.client.get_note(summary["id"]))
+            note_id = str(summary.get("id") or "(a note without an id)")
+            try:
+                meeting = self.to_meeting(self.client.get_note(summary["id"]))
+            except GranolaError as exc:
+                # Only what is about this one note. A rejected key (401), a
+                # plan without API access (402), rate limiting and the network
+                # are about the account or the service, and fail the run.
+                if exc.status is None or exc.status in (401, 402, 429) or exc.status >= 500:
+                    raise
+                self.skipped.append((note_id, f"HTTP {exc.status}"))
+                continue
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                self.skipped.append((note_id, f"unexpected content: {exc!r}"))
+                continue
+            yielded += 1
+            yield meeting
+        if not yielded and len(self.skipped) >= ALL_SKIPPED_FAILS_AT:
+            raise GranolaError(f"none of {len(self.skipped)} notes could be read "
+                               f"(the first: {self.skipped[0][0]}, {self.skipped[0][1]})")
 
     def to_meeting(self, note: dict) -> Meeting:
         """Map a Granola note (from Get Note, with transcript) to a Meeting."""
@@ -185,12 +249,18 @@ class GranolaApiAdapter(MeetingSource):
         start = event.get("scheduled_start_time") or note["created_at"]
         end = event.get("scheduled_end_time") or (items[-1]["end_time"] if items else None)
 
-        # Attendees plus calendar invitees, de-duplicated by email.
+        # Attendees plus calendar invitees, de-duplicated by email. The first
+        # real name wins; an empty name, or the address repeated as the name,
+        # is not a name (SPEC §4.3).
         people: dict[str, Optional[str]] = {}
         for p in (note.get("attendees") or []) + (event.get("invitees") or []):
             email = (p.get("email") or "").lower()
-            if email:
-                people[email] = people.get(email) or p.get("name")
+            if not email:
+                continue
+            name = p.get("name") or None
+            if name and name.lower() == email:
+                name = None
+            people[email] = people.get(email) or name
 
         return Meeting(
             source=self.name,

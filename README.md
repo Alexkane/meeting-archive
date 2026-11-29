@@ -65,7 +65,7 @@ Then connect your assistant (below) and set up the nightly job (one command, fur
 | Tool | What it does |
 |---|---|
 | `search_meetings` | Full-text search across titles, summaries, notes, tasks and transcripts, all providers |
-| `list_meetings` | Meetings by date range and/or attendee email, newest first |
+| `list_meetings` | Meetings by date range (days in your own time zone, not UTC) and/or attendee email, newest first |
 | `get_meeting` | One meeting: summary, notes, tasks, attendees and transcript (long transcripts in pages) |
 
 In Claude Desktop, open **Settings → Developer → Edit Config** and add an entry to `mcpServers`. Use the full path from `which meeting-archive`, since apps don't see your shell's `PATH`:
@@ -83,9 +83,11 @@ In Claude Desktop, open **Settings → Developer → Edit Config** and add an en
 
 Restart Claude Desktop. Other MCP clients take the same command and arguments.
 
-**How `--refresh` works.** Before answering a tool call, the server runs an incremental sync of the named provider: only notes changed since the last successful sync, so usually one or two API requests. It does this at most every 5 minutes (`--refresh-interval SECONDS`). Failures are never shown as errors. They're recorded in the sync log (see `status`), and the answer comes from the archive. Leave `--refresh` out for a purely offline, archive-only server.
+**How `--refresh` works.** Before answering a tool call, the server runs an incremental sync of the named provider: only notes changed since the last successful sync, so usually one or two API requests. It does this at most every 5 minutes (`--refresh-interval SECONDS`). Failures are never shown as errors. They're recorded in the sync log (see `status`), and the answer comes from the archive, with a note beside the results telling the assistant that the newest meetings may be missing. The same note appears when a provider hasn't synced for two days, so an assistant never presents a stale archive as a complete one. Leave `--refresh` out for a purely offline, archive-only server.
 
 The Granola key is read from `GRANOLA_API_KEY` if set, otherwise from the macOS Keychain item `granola-api-key` (`--keychain-service` to change). The first time, macOS may ask whether `security` can read it; choose **Always Allow**.
+
+Know what that means: a key stored with `security add-generic-password` can afterwards be read, without a prompt, by any program running as you that calls `security`. That is how every command-line tool's Keychain use works, and it is the price of an unattended nightly job. A key saved by the [Mac app](https://github.com/Alexkane/meeting-archive-macos) is the other way round: only the app can read it unprompted, so the CLI's nightly job can't use it. If you run both, add the key with the command above and choose "Use Saved Key" in the app.
 
 Tool queries always use a read-only database connection; only the refresh step writes.
 
@@ -130,13 +132,14 @@ The archive lives at `~/MeetingArchive/meetings.db` unless you pass `--db PATH` 
 
 | Command | Purpose |
 |---|---|
-| `import-jamie CSV [--incomplete ID…]` | Import a Jamie export. Safe to re-run. Jamie doesn't mark meetings your plan shortened; list their ids to flag them. |
-| `sync-granola [--full]` | Pull new and changed Granola notes (incremental after the first run). |
+| `import-jamie CSV [--incomplete ID…]` | Import a Jamie export. Safe to re-run. Jamie doesn't mark meetings your plan shortened; list their ids to flag them (also works on meetings imported earlier; a later import never clears the flag). |
+| `sync-granola [--full]` | Pull new and changed Granola notes (incremental after the first run). Network drops are retried; a note Granola lists but won't hand over is skipped and reported, so one bad note can't stop the rest. |
 | `mcp [--refresh granola] [--no-activity-log]` | Serve the archive over MCP, optionally with sync-on-read. Keeps a record of what assistants ask for. |
 | `activity [-n N] [--clear]` | Show what assistants have asked for, newest first, or delete the record. |
 | `search QUERY` | Full-text search: words, `"exact phrases"`, `OR`, `NOT`, `prefix*`, `title:word`. |
 | `export-markdown DIR` | One Markdown file per meeting, with YAML front matter (works with Obsidian). |
-| `backup DIR` | Verified, compressed snapshot (`.db.gz`, about 40% of the database size). `VACUUM INTO` is safe while other processes write; each snapshot passes `integrity_check` and is moved into place in one step, so a syncing folder never sees a partial file. Keeps the newest per day for 7 days, per week for 4 weeks and per month for 12 months (`--daily/--weekly/--monthly`); `--no-compress` for a plain `.db`. Restore: `gunzip -c SNAPSHOT.db.gz > ~/MeetingArchive/meetings.db`. |
+| `backup DIR` | Verified, compressed snapshot (`.db.gz`, about 40% of the database size). `VACUUM INTO` is safe while other processes write; each snapshot passes `integrity_check` and is moved into place in one step, so a syncing folder never sees a partial file. Keeps the newest per day for 7 days, per week for 4 weeks and per month for 12 months (`--daily/--weekly/--monthly`); `--no-compress` for a plain `.db`. The newest snapshot is always kept. |
+| `restore SNAPSHOT` | Put a backup back. The snapshot is checked first (anything that isn't a sound archive is refused), your current archive is copied beside it as `meetings-before-restore-….db`, and the content is replaced in place, so an MCP server or the Mac app that has the archive open carries on with the restored one. Don't restore with `gunzip -c … > meetings.db`: it pulls the file out from under whatever has it open. |
 | `nightly [--backup-dir DIR] [--no-granola]` | Sync Granola, back up and check health in one go; a macOS notification and exit code 1 if any step fails. A failed sync doesn't stop the backup. |
 | `install-nightly [--backup-dir DIR] [--hour H] [--minute M] [--run-now]` | Run `nightly` every day with `launchd` (macOS; default 03:17). `uninstall-nightly` removes it. |
 | `status [--watch SOURCE…]` | Counts and sync health per source; exits 1 if a watched source (default: granola) hasn't synced in 2 days. |

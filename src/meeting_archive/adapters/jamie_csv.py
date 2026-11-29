@@ -82,6 +82,11 @@ class JamieCsvAdapter(MeetingSource):
 
     def to_meeting(self, r: dict[str, str]) -> Meeting:
         """Map one Jamie row to a Meeting."""
+        # A row shorter than the header comes back with None for the missing
+        # columns, and a longer one with its extra fields under the key None.
+        # Either made the whole import fail (the Mac app imports the same file
+        # fine): missing columns are empty, extra fields are dropped.
+        r = {k: ("" if v is None else v) for k, v in r.items() if k is not None}
         return Meeting(
             source=self.name,
             source_id=r["meeting_id"],

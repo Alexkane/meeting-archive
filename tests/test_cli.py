@@ -155,6 +155,9 @@ def test_install_nightly_writes_and_loads_the_agent(tmp_path, mac, capsys):
     assert plist["StandardOutPath"] == str(tmp_path / "home/Library/Logs/meeting-archive.log")
     # It runs this interpreter, with every path absolute: launchd has no shell, no PATH and no cwd.
     command = plist["ProgramArguments"]
+    # Through /bin/sh, which checks the interpreter still exists before running it.
+    assert command[:3] == ["/bin/sh", "-c", cli.NIGHTLY_WRAPPER]
+    command = command[3:]
     assert command[:3] == [sys.executable, "-m", "meeting_archive.cli"]
     # ...and what it runs is a command this CLI really accepts.
     parsed = cli.build_parser().parse_args(command[3:])
@@ -163,6 +166,7 @@ def test_install_nightly_writes_and_loads_the_agent(tmp_path, mac, capsys):
 
     domain = f"gui/{os.getuid()}"
     assert mac == [("bootout", f"{domain}/com.meeting-archive.nightly"),   # replace a loaded older one
+                   ("enable", f"{domain}/com.meeting-archive.nightly"),    # undo the Mac app's "Turn It Off"
                    ("bootstrap", domain, str(path)),
                    ("kickstart", f"{domain}/com.meeting-archive.nightly")]
     assert "03:17" in capsys.readouterr().out
@@ -252,3 +256,61 @@ def test_notify_passes_the_message_as_data_not_script(monkeypatch, capsys):
     assert ran[0][0] == "osascript" and ran[0][-1] == nasty          # the last argument, verbatim
     assert not any(nasty in part for part in ran[0][:-1])            # never inside the script itself
     assert nasty in capsys.readouterr().err                          # and always in the log
+
+
+def test_a_scheduled_job_whose_python_is_gone_says_so(tmp_path, mac):
+    """`brew upgrade` leaves pipx's interpreter a dangling link. launchd could not start
+    the job at all, so nothing was logged and nothing notified: the job failed in silence."""
+    assert main(["--db", str(tmp_path / "a.db"), "install-nightly", "--no-granola"]) == 0
+    command = plistlib.loads((tmp_path / "home" / AGENT).read_bytes())["ProgramArguments"]
+    gone = tmp_path / "venv-python"
+    gone.symlink_to(tmp_path / "python3.12-that-was-upgraded-away")
+    command[3] = str(gone)
+    # PATH is emptied of osascript's folder only by using a fake one: never post a real notification.
+    wrapper = command[2].replace("/usr/bin/osascript", "/usr/bin/true")
+    done = subprocess.run([*command[:2], wrapper, *command[3:]], capture_output=True, text=True, cwd="/")
+    assert done.returncode == 78
+    assert "is missing" in done.stderr and "install-nightly" in done.stderr
+
+
+def test_restore_command_puts_a_backup_back_and_keeps_what_was_there(tmp_path, jamie_csv, capsys):
+    db, backups = tmp_path / "a.db", tmp_path / "bk"
+    main(["--db", str(db), "import-jamie", str(jamie_csv)])
+    main(["--db", str(db), "backup", str(backups)])
+    snapshot = next(backups.glob("a-*.db.gz"))
+    main(["--db", str(db), "import-jamie", str(jamie_csv), "--incomplete", "abc123def456"])
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "restore", str(snapshot)]) == 0
+    out = capsys.readouterr().out
+    assert "restored 3 meetings" in out and "(3 meetings) was kept as" in out
+    assert len(list(tmp_path.glob("a-before-restore-*.db"))) == 1
+
+    # Something that is not a backup is refused, in words, and changes nothing.
+    wrong = tmp_path / "notes.db"
+    wrong.write_text("not a database")
+    assert main(["--db", str(db), "restore", str(wrong)]) == 1
+    assert "nothing was changed" in capsys.readouterr().err
+    assert main(["--db", str(db), "restore", str(tmp_path / "missing.db.gz")]) == 1
+
+
+def test_incomplete_marks_a_meeting_that_was_already_imported(tmp_path, jamie_csv, capsys):
+    db = tmp_path / "a.db"
+    main(["--db", str(db), "import-jamie", str(jamie_csv)])
+    main(["--db", str(db), "import-jamie", str(jamie_csv), "--incomplete", "abc123def456"])
+    assert "1 marked incomplete" in capsys.readouterr().out
+    main(["--db", str(db), "status", "--watch"])
+    assert "(1 incomplete)" in capsys.readouterr().out
+
+
+def test_a_database_that_is_not_an_archive_is_refused_without_a_traceback(tmp_path, capsys):
+    import sqlite3
+    other = tmp_path / "photos.db"
+    con = sqlite3.connect(other)
+    con.execute("CREATE TABLE albums (name)")
+    con.commit()
+    con.close()
+    before = other.read_bytes()
+    assert main(["--db", str(other), "status"]) == 2
+    assert "not a meeting archive" in capsys.readouterr().err
+    assert other.read_bytes() == before

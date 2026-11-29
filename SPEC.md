@@ -27,6 +27,8 @@ Data flows one way: providers → adapters → archive → readers (CLI, MCP ser
 - Journal mode MUST be `DELETE` (rollback journal), not WAL. The archive is meant to be one self-contained file that can be copied, synced and backed up. Writers set `PRAGMA journal_mode = DELETE` on open.
 - `PRAGMA foreign_keys = ON` on every connection that writes.
 - Text is UTF-8.
+- A file the implementation creates (the archive, a snapshot, a safety copy) is created readable by its owner only (mode `0600`). An existing archive's permissions are left as they are.
+- **Opening.** `user_version` is read before anything that writes, including the journal-mode pragma. A file with `user_version` 0 that already has tables, none of them `meetings`, is another program's database: it MUST be refused, unchanged. The schema is applied only to a file that needs it (a new one, or one missing a table) and in a single transaction, so an interrupted setup leaves a new file new. It MUST NOT be applied on every open: that takes the write lock each time, and a read-only command then waits on whichever process is mid-sync.
 
 ### 2.2 Schema (version 1)
 
@@ -81,6 +83,10 @@ The same real-world meeting recorded by two providers has two ids. Merging acros
 
 On each upsert, if the new `raw_json` is byte-identical to the stored one, the row is left untouched ("unchanged"). Otherwise every field is rewritten and the meeting's attendees and tags are replaced. Byte-identical serialization across implementations is NOT required: a difference only causes a harmless rewrite.
 
+`incomplete` is the exception: an update never clears it (`incomplete = max(stored, new)`). It is not part of the raw record, so a provider editing a title must not silently remove a flag the user set. Setting it on a meeting that is already archived is a direct update of that row, since re-importing an unchanged record changes nothing.
+
+Text that is not valid Unicode (a lone UTF-16 surrogate, which JSON can escape on its own) is stored with U+FFFD in place of the offending code unit. It MUST NOT fail the write.
+
 ### 3.3 Deletions
 
 Meetings are never deleted because a provider deleted or stopped returning them. The archive is a record of what existed. Deleting rows is a user action only.
@@ -107,13 +113,18 @@ Providers that already deliver this format (Jamie) are stored as delivered.
 
 ### 4.3 Attendees
 
-Emails are lowercased. A display name identical to the email (case-insensitive) is stored as NULL. Duplicates by email within one meeting are dropped. The first non-empty name wins.
+Emails are lowercased. A display name that is empty, or identical to the email (case-insensitive), is stored as NULL, in every adapter. Duplicates by email within one meeting are dropped. The first real name wins.
 
 ## 5. Syncing
 
 ### 5.1 Runs
 
-Every adapter run happens in one transaction: either every meeting from the run is committed, or none is. Whatever the outcome, one `sync_runs` row is written afterwards:
+A run has two parts. First the adapter fetches and translates every record, with no transaction open: the write lock MUST NOT be held across network requests, because other processes share the file. Then everything fetched is written in one transaction (`BEGIN IMMEDIATE`).
+
+- **A failed run keeps nothing.** If the provider as a whole fails (the key is rejected, the plan has no API access, the network is down after retries, the file is not an export), nothing from the run is committed and the run is recorded as `error`.
+- **One bad record is skipped, not fatal.** A record that cannot be fetched (the provider lists it but answers 4xx for it), translated (a required field is missing) or stored (its start time is not a timestamp) is left out and named in `detail`; the rest are committed and the run is `ok`. Without this rule one such record fails every run, and because a failed run never advances the incremental window (§5.2), every later run meets it again: nothing is ever archived again. If five or more records are fetched and every one is skipped, the fault is not in the records and the run is an `error`.
+
+Whatever the outcome, one `sync_runs` row is written afterwards:
 
 | Column | Meaning |
 |---|---|
@@ -121,7 +132,7 @@ Every adapter run happens in one transaction: either every meeting from the run 
 | `started_at`, `finished_at` | ISO-8601 UTC, second precision |
 | `status` | `ok` or `error` |
 | `seen`, `inserted`, `updated` | Counts (unchanged = seen − inserted − updated) |
-| `detail` | Free text: what was synced (file name, API base URL) and, on error, the error |
+| `detail` | Free text: what was synced (file name, API base URL); on error, the error; and when records were skipped, `skipped N: id (why); id (why)` for the first ten |
 
 ### 5.2 Incremental sync
 
@@ -158,7 +169,8 @@ Base URL `https://public-api.granola.ai`, bearer API key (`grn_…`, Business/En
 
 - List: `GET /v1/notes?page_size=30[&updated_after=T][&cursor=C]`, paged by `hasMore`/`cursor`. `updated_after` MUST be sent as `YYYY-MM-DDTHH:MM:SSZ`; Granola rejects `+00:00` offsets with HTTP 400. Notes with `deleted_at` set are skipped (§3.3).
 - Detail: `GET /v1/notes/{id}?include=transcript`. On HTTP 413 (transcript too large), fetch the note without `include` and page the transcript from `GET /v1/notes/{id}/transcript?page_size=100[&cursor=C]`.
-- Retry 429 and 5xx with exponential backoff, honouring `Retry-After`. Space requests at least 250 ms apart.
+- Retry 429, 5xx **and network failures** (a timeout, a dropped connection) up to six tries, with exponential backoff, honouring a numeric `Retry-After`. No single wait exceeds 120 s, and there is no wait after the last try. Space requests at least 250 ms apart.
+- A 4xx for one note's detail (other than 401, 402 and 429) skips that note (§5.1). 401 and 402 are about the account and fail the run.
 
 | Granola field | Archive field |
 |---|---|
@@ -179,6 +191,8 @@ Base URL `https://public-api.granola.ai`, bearer API key (`grn_…`, Business/En
 
 Secrets are never stored in the archive, in config files or in logs. The Granola key is looked up in this order: the `GRANOLA_API_KEY` environment variable, then (macOS) the Keychain generic-password item with service `granola-api-key`. An app SHOULD use the same Keychain service name, so the CLI and the app share one key.
 
+Sharing has a limit set by macOS, not by this project: a Keychain item can be read without a prompt only by the program that created it. An item created with the `security` tool is readable by anything that runs `security` as the user; an item created by an app is readable, unprompted, only by that app, so the CLI's unattended nightly job cannot use it. An implementation's documentation MUST say which of the two a user has.
+
 ## 8. MCP server
 
 `meeting-archive mcp` speaks the Model Context Protocol over stdio: JSON-RPC 2.0, one message per line. stdout carries only protocol messages; diagnostics go to stderr. It answers `initialize` (echoing the client's `protocolVersion`, with capability `tools`), `ping`, `tools/list` and `tools/call`. Notifications get no reply. Unknown methods return error `-32601`, and unparseable lines return error `-32700`.
@@ -188,10 +202,18 @@ Server name: `meeting-archive`. Tools:
 | Tool | Arguments | Returns (JSON text) |
 |---|---|---|
 | `search_meetings` | `query` (required), `limit` 1–50, default 10 | `[{id, source, title, start_utc, excerpt}]`, best match first. FTS5 syntax is accepted; if the query isn't valid FTS5, its words are retried as quoted literals joined by `OR` |
-| `list_meetings` | `from_date`, `to_date` (inclusive dates), `attendee` (substring of email), `limit` 1–200, default 50 | `[{id, source, title, start_utc, short_summary}]`, newest first |
-| `get_meeting` | `id` (required), `transcript_offset` ≥ 0, default 0 | Meeting fields, `attendees` (`Name <email>` or `email`), `tags`, `note` if incomplete, `transcript` (a page of at most 40,000 characters from the offset), `transcript_total_chars`, `next_offset` (NULL on the last page) |
+| `list_meetings` | `from_date`, `to_date` (inclusive, see below), `attendee` (substring of email), `limit` 1–200, default 50 | `[{id, source, title, start_utc, short_summary}]`, newest first |
+| `get_meeting` | `id` (required), `transcript_offset` ≥ 0, default 0 (a negative offset is a tool error) | Meeting fields, `attendees` (`Name <email>` or `email`), `tags`, `note` if incomplete, `transcript` (a page of at most 40,000 characters from the offset), `transcript_total_chars`, `next_offset` (NULL on the last page) |
 
 Tool failures (unknown id, bad arguments) are returned as results with `isError: true`, not as protocol errors.
+
+**Date ranges.** `from_date` and `to_date` are each either `YYYY-MM-DD` or an ISO-8601 timestamp.
+
+- A date is a calendar day **in the local time zone of the machine the server runs on** (the user's), not a UTC day: `from_date` starts at that day's local midnight, and `to_date` runs up to, but not including, the next local midnight. Read as UTC days, "yesterday" asked from Sydney omits every meeting before 11:00 and includes this morning's.
+- A timestamp is an instant, inclusive at either end. Without an offset it is local time (unlike a stored timestamp, §4.1: this one came from the person at the machine).
+- Anything else (`last week`, `2026-3-5`, a number) is a tool error: `from_date must be a date like 2026-09-01 or an ISO-8601 timestamp, not '<value>'`. It MUST NOT be passed to the query, where it would match nothing and read as "no meetings".
+
+Both bounds are converted to the archive's canonical form (§4.1) and compared with `start_utc` as strings.
 
 Queries MUST use a read-only connection. With **sync-on-read** enabled (`--refresh SOURCE`), each `tools/call`, but not `tools/list`, first runs an incremental sync (§5.2) of the named live sources, at most once per refresh interval (default 300 s). A refresh failure MUST NOT fail the tool call: it is recorded in `sync_runs`, and the call is answered from the archive.
 
@@ -234,21 +256,47 @@ A non-string argument is recorded as its JSON text. `tools/list`, `ping` and a c
 
 `meeting-archive activity` prints the log newest first, in words; `activity --clear` deletes it.
 
+### 8.2 Telling the assistant the archive is behind
+
+Results from a stale archive look exactly like results from a current one, and an assistant asked "did I meet Sam this week?" will answer "no" from an archive that stopped syncing three weeks ago. So a successful `search_meetings` or `list_meetings` result MAY carry a second `content` item of type `text` after the JSON one; the JSON item's shape never changes. `get_meeting` never carries one.
+
+For each live source (`granola`) with at least one row in `sync_runs`, at most one sentence, the first that applies:
+
+| Condition | Sentence |
+|---|---|
+| No `ok` run | `Note: granola has never synced successfully, so its meetings may be missing from these results.` |
+| Newest `ok` run started more than 2 days ago | `Note: granola has not synced since YYYY-MM-DD, so meetings after that may be missing from these results.` (the UTC date of that run) |
+| The newest run is an `error` | `Note: the last check of granola for new meetings failed, so the newest may be missing from these results.` |
+
+Sentences are joined with a newline. A source that has never run is not mentioned: nothing of its is expected. The two-day threshold is §5.3's.
+
 ## 9. Backups
 
 A backup is a snapshot of the archive written into a destination folder, typically one a cloud service syncs.
 
-1. Build the snapshot with `VACUUM INTO` into a staging file next to the live database, named `.<stem>-<stamp>.db.partial`. Never copy the live file directly.
-2. Check the staging file with `PRAGMA integrity_check`. Anything other than `ok` fails the backup.
-3. Compress it with gzip (default; `--no-compress` keeps a plain `.db`).
-4. Move it into the destination in one step as `<stem>-YYYYMMDD-HHMMSS.db.gz`, where the stamp is UTC. The destination never sees partial files.
-5. Prune. Only files matching `^<stem>-\d{8}-\d{6}\.db(\.gz)?$` are considered; anything else in the folder is never touched. Keep the newest snapshot overall, plus the newest snapshot in each of the 7 most recent days, 4 most recent ISO weeks and 12 most recent months that have snapshots (counts configurable). Periods without snapshots don't use up a slot. Delete the rest.
+1. Build the snapshot with `VACUUM INTO` into a file inside a hidden working folder next to the live database, `.<stem>-<stamp>-<random>.partial/`, created mode `0700` and unique to the run. Never copy the live file directly. (Private, because SQLite creates the copy world-readable; unique, because two backups started in the same second must not delete each other's work.)
+2. Check the copy: `PRAGMA integrity_check` must answer `ok`, and it must be an archive (below). Anything else fails the backup.
+3. Compress it with gzip (default; `--no-compress` keeps a plain `.db`), then **read the compressed file back to its checksum**. The check in step 2 was on the uncompressed copy; a compressor that failed quietly must not leave a broken file as the newest snapshot.
+4. Flush it to disk and move it into the destination in one step as `<stem>-YYYYMMDD-HHMMSS.db.gz`, where the stamp is UTC. The destination never sees a partial file under a snapshot's name: across volumes, copy to `.<name>.partial` in the destination, compare sizes, then rename.
+5. Prune. Only files matching `^<stem>-\d{8}-\d{6}\.db(\.gz)?$` whose stamp is a real date are considered; anything else in the folder is never touched. Keep the newest snapshot overall, plus the newest snapshot in each of the 7 most recent days, 4 most recent ISO weeks and 12 most recent months that have snapshots (counts configurable), **and always the snapshot just written** (with the clock set back, its stamp is older than every other). Periods without snapshots don't use up a slot. Delete the rest.
+6. Working folders older than a day belong to a run that died and are removed at the start of the next backup.
 
-Restore: `gunzip -c SNAPSHOT.db.gz > meetings.db`.
+**A file is an archive** if it passes `integrity_check`, its `user_version` equals the spec version, and it has every table of §2.2.
+
+### 9.1 Restore
+
+`meeting-archive restore SNAPSHOT`. Restoring replaces the archive's content with a snapshot's.
+
+1. Unpack the snapshot (gzip or plain) into a private working folder and check that it is an archive. Any other file, an empty database included, is refused and nothing is changed.
+2. A snapshot with no meetings MUST NOT replace an archive that has some.
+3. Copy the current archive, byte for byte, to `<stem>-before-restore-<stamp>.db` beside it, while holding the archive's exclusive lock. A plain copy, not `VACUUM INTO`, which refuses a damaged archive: a damaged archive is the commonest reason to restore. The name never matches step 5's pattern, so pruning leaves it alone.
+4. Replace the content **in place**, through SQLite's online backup API with the open archive as the destination. The safety copy SHOULD be taken under the same lock as the replacement.
+
+The archive file itself MUST NOT be replaced (renamed over, or overwritten with `gunzip -c SNAPSHOT > meetings.db`, which earlier versions of this document recommended). Other processes hold it open for hours: after a rename they keep reading and writing a file that no longer has a name, and whatever they archive is lost without an error; an overwrite under an open connection can corrupt it.
 
 ## 10. Markdown export
 
-One file per meeting, named `YYYY-MM-DD HHMM <title>.md` in local time. The title is made filesystem-safe and truncated to 80 characters, with ` (2)`, ` (3)`, … added on collisions. Each file has YAML front matter (`title`, `id`, `source`, `start`, `end`, `url`, `attendees`, `tags`, `incomplete`), followed by `# title`, a **When**/**Attendees** line and the sections Overview, Summary, Notes, Tasks and Transcript; empty sections are omitted. The summary's own headings are demoted one level.
+One file per meeting, named `YYYY-MM-DD HHMM <title>.md` in local time. The title is made filesystem-safe (reserved characters and runs of whitespace become one space), cut to 80 characters and then to 200 UTF-8 bytes on a character boundary (file names are limited to 255 bytes, and 80 characters of Japanese are 240), and stripped of trailing dots and spaces last. ` (2)`, ` (3)`, … are added on collisions. Each file has YAML front matter (`title`, `id`, `source`, `start`, `end`, `url`, `attendees`, `tags`, `incomplete`), followed by `# title`, a **When**/**Attendees** line and the sections Overview, Summary, Notes, Tasks and Transcript; empty sections are omitted. The summary's own headings are demoted one level.
 
 ## 11. Scheduling (informative)
 

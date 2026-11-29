@@ -84,7 +84,11 @@ class Refresher:
             return []
         self._last = now
         report = []
-        store = Store(self.db_path)
+        try:
+            store = Store(self.db_path)
+        except Exception as exc:  # deliberate, as below: a locked or unreadable archive included
+            print(f"meeting-archive: refresh failed: {exc}", file=sys.stderr)
+            return [f"refresh failed: {exc}"]
         try:
             for factory in self.sources:
                 try:
