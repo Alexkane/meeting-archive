@@ -16,10 +16,11 @@ Note-taking apps change plans, move exports and APIs to paid tiers, encrypt thei
 - **An MCP proxy you control.** Your assistant talks to `meeting-archive mcp`, never to a provider. With `--refresh`, each query first pulls the latest meetings from your current provider into the archive (*sync-on-read*), then answers from the archive. Every read extends your backup, and if the provider is down or cuts you off, answers keep coming from what's already archived.
 - **One SQLite file.** No server; back it up by copying it. Full-text search over every transcript (FTS5). Each record also keeps the provider's original data, untouched.
 - **Transcripts first.** Any model can regenerate a summary; the transcript is the part you can't get back.
+- **A record of what was read.** Every request an assistant makes is written down on your machine: what it searched for and which meetings it read, never their content.
 - **Notices when syncing breaks.** Every sync is logged; `status` exits non-zero when a source hasn't synced recently, and the nightly job raises a macOS notification.
 - **Standard library only.** Python 3.10+, no dependencies.
 
-> **Status: early (v0.5).** The Jamie importer has been run against a real 95-meeting export. The Granola adapter follows Granola's published API and is tested against fixtures, but has not yet seen much live data. Please open an issue if something doesn't match what your provider returns.
+> **Status: early (v0.6).** The Jamie importer has been run against a real 95-meeting export. The Granola adapter follows Granola's published API and is tested against fixtures, but has not yet seen much live data. Please open an issue if something doesn't match what your provider returns.
 
 ## Supported providers
 
@@ -88,6 +89,20 @@ The Granola key is read from `GRANOLA_API_KEY` if set, otherwise from the macOS 
 
 Tool queries always use a read-only database connection; only the refresh step writes.
 
+**See what your assistant asked.** The server writes down every request an assistant makes: when, which assistant, what it searched for or read, and how much came back. It never records the content of a meeting.
+
+```sh
+meeting-archive activity
+```
+
+```
+2026-11-29 10:14  Claude        Read “Quarterly planning”  (12,400 characters of transcript)
+2026-11-29 10:14  Claude        Searched for “budget”  (4 meetings)
+2026-11-29 10:13  Claude        Connected
+```
+
+The record is a text file on your machine and goes nowhere else (on macOS, `~/Library/Application Support/Meeting Archive/assistant-activity.jsonl`). `meeting-archive activity --clear` deletes it, and `mcp --no-activity-log` stops it being kept.
+
 ## Nightly job (safety net)
 
 Sync-on-read keeps the archive current whenever you use it. The nightly job covers the days you don't, and makes the off-machine backups. One command sets it up on a Mac:
@@ -117,7 +132,8 @@ The archive lives at `~/MeetingArchive/meetings.db` unless you pass `--db PATH` 
 |---|---|
 | `import-jamie CSV [--incomplete ID…]` | Import a Jamie export. Safe to re-run. Jamie doesn't mark meetings your plan shortened; list their ids to flag them. |
 | `sync-granola [--full]` | Pull new and changed Granola notes (incremental after the first run). |
-| `mcp [--refresh granola]` | Serve the archive over MCP, optionally with sync-on-read. |
+| `mcp [--refresh granola] [--no-activity-log]` | Serve the archive over MCP, optionally with sync-on-read. Keeps a record of what assistants ask for. |
+| `activity [-n N] [--clear]` | Show what assistants have asked for, newest first, or delete the record. |
 | `search QUERY` | Full-text search: words, `"exact phrases"`, `OR`, `NOT`, `prefix*`, `title:word`. |
 | `export-markdown DIR` | One Markdown file per meeting, with YAML front matter (works with Obsidian). |
 | `backup DIR` | Verified, compressed snapshot (`.db.gz`, about 40% of the database size). `VACUUM INTO` is safe while other processes write; each snapshot passes `integrity_check` and is moved into place in one step, so a syncing folder never sees a partial file. Keeps the newest per day for 7 days, per week for 4 weeks and per month for 12 months (`--daily/--weekly/--monthly`); `--no-compress` for a plain `.db`. Restore: `gunzip -c SNAPSHOT.db.gz > ~/MeetingArchive/meetings.db`. |
@@ -138,7 +154,7 @@ Tables: `meetings` (one row per meeting, including `raw_json`), `attendees`, `ta
 
 ## Design
 
-The file formats and behaviour every implementation must share (schema, ids, timestamps, sync, MCP tools, backups) are specified in [SPEC.md](SPEC.md), so the archive can be read and written by other implementations. The planned native macOS app is described in [MACOS_APP.md](MACOS_APP.md).
+The file formats and behaviour every implementation must share (schema, ids, timestamps, sync, MCP tools, backups) are specified in [SPEC.md](SPEC.md), so the archive can be read and written by other implementations. A native macOS app built to it lives in [meeting-archive-macos](https://github.com/Alexkane/meeting-archive-macos) (GPL-3.0); [MACOS_APP.md](MACOS_APP.md) is its original brief, and the app has since moved on from parts of it.
 
 
 **In: adapters.** Providers plug in through the [Adapter pattern](https://en.wikipedia.org/wiki/Adapter_pattern) (GoF, object-adapter form):

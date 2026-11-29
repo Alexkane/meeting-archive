@@ -195,6 +195,45 @@ Tool failures (unknown id, bad arguments) are returned as results with `isError:
 
 Queries MUST use a read-only connection. With **sync-on-read** enabled (`--refresh SOURCE`), each `tools/call`, but not `tools/list`, first runs an incremental sync (§5.2) of the named live sources, at most once per refresh interval (default 300 s). A refresh failure MUST NOT fail the tool call: it is recorded in `sync_runs`, and the call is answered from the archive.
 
+### 8.1 Activity log
+
+The server keeps a record of what each assistant asked for, so the archive's owner can see who has been reading it. It is a file of its own, never a table in the archive: queries use a read-only connection (above), and that guarantee is worth more than keeping everything in one file.
+
+**Location.** One file per user:
+
+| Platform | Path |
+|---|---|
+| macOS | `~/Library/Application Support/Meeting Archive/assistant-activity.jsonl` |
+| elsewhere | `$XDG_STATE_HOME/meeting-archive/assistant-activity.jsonl`, with `~/.local/state` when `XDG_STATE_HOME` is unset |
+
+The environment variable `MEETING_ARCHIVE_ACTIVITY_LOG` names another file; set to an empty string it turns the log off, as does `mcp --no-activity-log`. The file is created readable and writable by its owner only (mode `0600`), since it holds search terms and meeting titles.
+
+**Format.** JSON Lines: one JSON object per line, UTF-8, appended in a single write so that two servers running at once never interleave. Keys appear in this order, and a key whose value is absent is omitted:
+
+| Key | Value |
+|---|---|
+| `at` | When, in the canonical timestamp form (§4.1) |
+| `client` | The client's `clientInfo.name` from its `initialize` request, if it gave one |
+| `event` | `connected` for an `initialize`, otherwise the tool's name |
+| `query` | `search_meetings`: the query |
+| `from_date`, `to_date`, `attendee` | `list_meetings`: each filter that was given and not empty |
+| `meeting_id` | `get_meeting`: the id asked for |
+| `title` | `get_meeting`: the meeting's title, when it was found |
+| `results` | `search_meetings`, `list_meetings`: how many meetings were returned |
+| `characters` | `get_meeting`: the length of the transcript page returned (the unit of `transcript_offset`) |
+| `error` | The text of a tool failure. A failed call has no `results` or `characters` |
+
+A non-string argument is recorded as its JSON text. `tools/list`, `ping` and a call to an unknown tool are not recorded: they touch no meeting.
+
+**Rules.**
+
+- The log MUST NOT contain meeting content: no transcript, summary, notes or search excerpt. What was said is in the archive; the log says only that it was asked for.
+- Writing the log MUST NOT fail or delay a tool call. If the entry can't be written, the call is answered and the failure reported on stderr.
+- When the file exceeds 1,000,000 bytes, the oldest half of its lines is dropped. The rewrite MUST be atomic, so a reader sees the old file or the new one.
+- A reader MUST skip a line it can't parse and carry on.
+
+`meeting-archive activity` prints the log newest first, in words; `activity --clear` deletes it.
+
 ## 9. Backups
 
 A backup is a snapshot of the archive written into a destination folder, typically one a cloud service syncs.
@@ -220,4 +259,5 @@ The CLI has a `nightly` command (sync, backup, status, and a macOS notification 
 - Share the archive with the CLI: same default path, same schema, same Keychain item. Either can run at any time.
 - Distribute outside the Mac App Store. The sandbox would block writing Claude Desktop's config and arbitrary backup folders. Sign with a Developer ID and notarize.
 - Ship the MCP server as a helper executable inside the app bundle, and register it in Claude Desktop's `claude_desktop_config.json` (`mcpServers.meeting-archive`). The app SHOULD re-check that entry on launch, since moving the app changes the helper's path.
+- Keep the activity log (§8.1) in the same file as the CLI, so the app can show what any assistant asked whichever of the two served it. An app MAY decline to log sessions it did not set up (a helper started with an explicit archive path by a script or a test).
 - Test against this repository's fixtures. The same inputs must produce the same rows (apart from `imported_at`/`updated_at` and `raw_json` serialization).

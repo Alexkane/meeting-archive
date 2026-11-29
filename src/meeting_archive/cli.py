@@ -284,7 +284,39 @@ def cmd_mcp(args) -> int:
     except FileNotFoundError as exc:
         print(exc, file=sys.stderr)  # stdout is reserved for the protocol
         return 2
-    serve(reader, refresher=refresher)
+    from . import activity
+    path = None if args.no_activity_log else activity.default_path()
+    recorder = activity.Recorder(activity.ActivityLog(path)) if path else None
+    serve(reader, refresher=refresher, activity=recorder)
+    return 0
+
+
+def cmd_activity(args) -> int:
+    """Show what AI assistants have asked the MCP server for, newest first."""
+    from datetime import datetime
+
+    from . import activity
+    path = activity.default_path()
+    if path is None:
+        print(f"the activity log is switched off ({activity.ENV} is empty)")
+        return 0
+    log = activity.ActivityLog(path)
+    if args.clear:
+        log.clear()
+        print(f"cleared {path}")
+        return 0
+    entries = log.entries(args.limit)
+    if not entries:
+        print(f"nothing recorded yet ({path})")
+        return 0
+    for entry in entries:
+        try:
+            when = datetime.fromisoformat(entry["at"].replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+        except (ValueError, AttributeError):
+            when = str(entry.get("at"))
+        result = activity.outcome(entry)
+        print(f"{when}  {activity.who(entry):<12}  {activity.what(entry)}" + (f"  ({result})" if result else ""))
+    print(f"\n{path}")
     return 0
 
 
@@ -365,7 +397,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="minimum seconds between refreshes (default: %(default)s)")
     s.add_argument("--keychain-service", default="granola-api-key",
                    help="macOS Keychain item holding the Granola key")
+    s.add_argument("--no-activity-log", action="store_true",
+                   help="don't record what assistants ask for (see `activity`)")
     s.set_defaults(func=cmd_mcp)
+
+    s = sub.add_parser("activity", help="show what AI assistants have asked for")
+    s.add_argument("-n", "--limit", type=int, default=30, help="how many entries, newest first (default 30)")
+    s.add_argument("--clear", action="store_true", help="delete the record (meetings are not affected)")
+    s.set_defaults(func=cmd_activity)
     return p
 
 
